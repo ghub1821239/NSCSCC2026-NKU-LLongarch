@@ -1,4 +1,7 @@
 `include "csr_def.vh"
+`ifdef SCHOOL_OOO
+import ooo_contract::*;
+`endif
 module mycpu_core #(
     parameter  TLBNUM = 16,
     parameter  ISSUE  = 2
@@ -94,17 +97,29 @@ wire    EXE2_MEM_fire;
 assign  preIF1_allow_in     = !preIF1_valid || (preIF2_allow_in && preIF1_ready_go);
 assign  preIF2_allow_in     = !preIF2_valid || (IF_allow_in && preIF2_ready_go);
 assign  IF_allow_in         = !IF_valid || (ID_allow_in && ID_can_accept_IF && IF_ready_go);
+`ifdef SCHOOL_OOO
+assign ID_allow_in = ID_can_accept_IF;
+`else
 assign  ID_allow_in         = !ID_valid || (EXE1_allow_in && ID_ready_go);
+`endif
 assign  EXE1_allow_in       = !EXE1_valid || (EXE2_allow_in && EXE1_ready_go);
 assign  EXE2_allow_in       = !EXE2_valid || (MEM_allow_in && EXE2_ready_go);
 assign  MEM_allow_in        = !MEM_valid || (WB_allow_in && MEM_ready_go);
+`ifdef SCHOOL_OOO
+assign WB_allow_in = !WB_valid || (WB_ready_go && (!ooo_complete_valid || ooo_complete_ready[0]));
+`else
 assign  WB_allow_in         = !WB_valid || (WB_ready_go);
+`endif
 
 assign  valid_in            = 1'b1;
 assign  preIF1_preIF2_valid = preIF1_valid & preIF1_ready_go;
 assign  preIF2_IF_valid     = preIF2_valid & preIF2_ready_go;
 assign  IF_ID_valid         = IF_valid & IF_ready_go;
+`ifdef SCHOOL_OOO
+assign ID_EXE1_valid = ooo_pick_valid && ooo_start_ready[0];
+`else
 assign  ID_EXE1_valid       = ID_valid & ID_ready_go;
+`endif
 assign  EXE1_EXE2_valid     = EXE1_valid & EXE1_ready_go & ~EXE1_need_cancel;
 assign  EXE2_MEM_valid      = EXE2_valid & EXE2_MEM_fire;
 assign  MEM_WB_valid        = MEM_valid & MEM_ready_go;
@@ -126,6 +141,101 @@ wire [31:0] rf_rdata2[ISSUE - 1 : 0];
 wire [31:0] rf_wdata [ISSUE - 1 : 0];
 
 wire        rf_we    [ISSUE - 1 : 0];
+
+`ifdef SCHOOL_OOO
+// The existing execution pipeline supplies results. Tags advance on the exact
+// same transfers as its data, including bubbles and downstream backpressure.
+wire [1:0] ooo_dispatch_count, ooo_dispatch_take, ooo_commit_count;
+candidate_t ooo_dispatch[0:2];
+allocation_t ooo_allocation[0:2];
+allocation_t ooo_pick_id;
+wire [4:0] ooo_iq_free, ooo_head_rob;
+wire [63:0] ooo_phys_ready;
+wire ooo_pick_valid;
+wire [2:0] ooo_start_ready, ooo_start_accept, ooo_complete_ready, ooo_complete_accept;
+wire [4:0] ooo_start_rob[0:2];
+wire [5:0] ooo_read_addr[0:5];
+wire [31:0] ooo_read_data[0:5];
+completion_t ooo_complete[0:2];
+retire_t ooo_commit[0:2];
+allocation_t tag_exe1, tag_exe2, tag_mem, tag_wb;
+wire [4:0] ooo_exe1_rob = tag_exe1.rob;
+wire [ISSUE-1:0] ooo_wb_valid;
+wire [31:0] ooo_wb_data[ISSUE-1:0];
+wire [1:0] ooo_no_forward[ISSUE-1:0];
+wire ooo_complete_valid = tag_wb.valid && ooo_wb_valid[0];
+
+assign ooo_start_rob[0] = ooo_pick_id.rob;
+assign ooo_start_rob[1] = '0;
+assign ooo_start_rob[2] = '0;
+assign ooo_read_addr[0] = ooo_pick_id.src0;
+assign ooo_read_addr[1] = ooo_pick_id.src1;
+// Width-one retirement can use a spare physical read port.
+assign ooo_read_addr[2] = ooo_commit[0].pnew;
+assign ooo_read_addr[3] = '0;
+assign ooo_read_addr[4] = '0;
+assign ooo_read_addr[5] = '0;
+always @* begin
+    ooo_complete[0] = '0;
+    ooo_complete[0].rob = tag_wb.rob;
+    ooo_complete[0].dst_valid = tag_wb.dst_valid;
+    ooo_complete[0].pdst = tag_wb.pnew;
+    ooo_complete[0].value = tag_wb.dst_valid ? ooo_wb_data[0] : 0;
+    ooo_complete[1] = '0;
+    ooo_complete[2] = '0;
+end
+rename_rob #(.RETIRE_WIDTH(1)) u_rename_rob (
+    .clk(clk), .resetn(resetn),
+    .dispatch_count(ooo_dispatch_count), .dispatch(ooo_dispatch),
+    .iq_free(ooo_iq_free), .lsq_free(4'd0),
+    .dispatch_take(ooo_dispatch_take), .allocation(ooo_allocation),
+    .issue_ready_bits(ooo_phys_ready), .oldest_rob(ooo_head_rob),
+    .start_valid({2'b00, ooo_pick_valid && EXE1_allow_in}),
+    .start_rob(ooo_start_rob), .start_ready(ooo_start_ready), .start_accept(ooo_start_accept),
+    .complete_valid({2'b00, ooo_complete_valid}), .complete(ooo_complete),
+    .complete_ready(ooo_complete_ready), .complete_accept(ooo_complete_accept),
+    .read_addr(ooo_read_addr), .read_data(ooo_read_data), .read_ready(),
+    .commit_count(ooo_commit_count), .commit(ooo_commit),
+    .branch_valid(1'b0), .branch_rob(5'd0), .branch_ready(), .recovery_accept(),
+    .recovery_event(), .recovery_busy(), .recovery_done(), .recovery_info(),
+    .rob_count(), .token_count(), .checkpoint_count(), .free_count()
+);
+
+always @(posedge clk) begin
+    if (!resetn) begin
+        tag_exe1 <= '0;
+        tag_exe2 <= '0;
+        tag_mem <= '0;
+        tag_wb <= '0;
+    end else begin
+        if (EXE1_allow_in) tag_exe1 <= ooo_start_accept[0] ? ooo_pick_id : '0;
+        if (EXE2_allow_in) tag_exe2 <= EXE1_EXE2_valid ? tag_exe1 : '0;
+        if (MEM_allow_in)  tag_mem <= EXE2_MEM_valid ? tag_exe2 : '0;
+        if (WB_allow_in)   tag_wb <= MEM_WB_valid ? tag_mem : '0;
+    end
+end
+
+wire retire_fire = ooo_commit[0].valid;
+wire retire_write = retire_fire && ooo_commit[0].dst_valid;
+wire [31:0] retire_data = retire_write ? ooo_read_data[2] : 0;
+genvar port;
+generate for (port=0;port<ISSUE;port=port+1) begin: school_retirement_ports
+    assign ooo_no_forward[port] = 0;
+    assign rf_we[port] = port == 0 && retire_write;
+    assign rf_waddr[port] = port == 0 && retire_write ? ooo_commit[0].dst : 0;
+    assign rf_wdata[port] = port == 0 ? retire_data : 0;
+    assign debug_commit_valid[port] = port == 0 && retire_fire;
+    assign debug_commit_exception[port] = 0;
+    assign debug_commit_pc[port*32+:32] = port == 0 && retire_fire ? ooo_commit[0].pc : 0;
+    assign debug_commit_rf_wen[port*4+:4] = {4{rf_we[port]}};
+    assign debug_commit_rf_wnum[port*5+:5] = rf_waddr[port];
+    assign debug_commit_rf_wdata[port*32+:32] = rf_wdata[port];
+end endgenerate
+assign debug_wb_pc = debug_commit_pc[31:0];
+assign debug_wb_rf_we = debug_commit_rf_wen[3:0];
+assign debug_wb_rf_wnum = rf_waddr[0];
+assign debug_wb_rf_wdata = rf_wdata[0];
+`endif
 
 //regfile instantiation
 regfile u_regfile(
@@ -1176,6 +1286,13 @@ decode #(
     .outbus_width        (ID_EXE1_bus_width       ),
     .ISSUE               (ISSUE                   )
 )u_decode(
+`ifdef SCHOOL_OOO
+    .ooo_dispatch_count(ooo_dispatch_count), .ooo_dispatch(ooo_dispatch),
+    .ooo_dispatch_take(ooo_dispatch_take), .ooo_allocation(ooo_allocation),
+    .ooo_head_rob(ooo_head_rob), .ooo_phys_ready(ooo_phys_ready), .ooo_iq_free(ooo_iq_free),
+    .ooo_pick_valid(ooo_pick_valid), .ooo_pick_id(ooo_pick_id), .ooo_start_fire(ooo_start_accept[0]),
+    .ooo_src0_value(ooo_read_data[0]), .ooo_src1_value(ooo_read_data[1]),
+`endif
     .clk                 (clk                     ),
     .resetn              (resetn                  ),
     //control signal
@@ -1252,8 +1369,13 @@ exe1 #(
     .EXE1_allow_in      (EXE1_allow_in       ),
     
     .ID_EXE1_bus        (ID_EXE1_bus         ),//bus
+`ifdef SCHOOL_OOO
+    .src1_capture_sel(ooo_no_forward),
+    .src2_capture_sel(ooo_no_forward),
+`else
     .src1_capture_sel   (src1_capture_sel     ),
     .src2_capture_sel   (src2_capture_sel     ),
+`endif
     .ID_need_alu2_rk(ID_need_alu2_rk  ),
     .EXE1_EXE2_bus      (EXE1_EXE2_bus       ),
     //stall
@@ -1412,6 +1534,12 @@ wb #(
     .WB_ready_go            (WB_ready_go            ),
     
     .MEM_WB_bus             (MEM_WB_bus             ),
+`ifdef SCHOOL_OOO
+    .debug_wb_pc(), .debug_wb_rf_wdata(), .debug_wb_rf_we(), .debug_wb_rf_wnum(),
+    .debug_commit_valid(ooo_wb_valid), .debug_commit_exception(), .debug_commit_pc(),
+    .debug_commit_rf_wen(), .debug_commit_rf_wnum(), .debug_commit_rf_wdata(),
+    .rf_waddr(), .rf_wdata(ooo_wb_data), .rf_we(),
+`else
     .debug_wb_pc            (debug_wb_pc            ),
     .debug_wb_rf_wdata      (debug_wb_rf_wdata      ),
     .debug_wb_rf_we         (debug_wb_rf_we         ),
@@ -1425,6 +1553,7 @@ wb #(
     .rf_waddr               (rf_waddr               ),
     .rf_wdata               (rf_wdata               ),
     .rf_we                  (rf_we                  ),
+`endif
     //stall
     .WB_rf_dest             (WB_rf_dest             ),
     .need_stall_csr         (wb_need_stall_csr      ),

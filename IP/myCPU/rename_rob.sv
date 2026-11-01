@@ -1,6 +1,12 @@
 `timescale 1ns/1ps
 import ooo_contract::*;
-module rename_rob (
+module rename_rob #(
+    parameter integer RETIRE_WIDTH = 3
+) (
+`ifdef SCHOOL_OOO
+    output wire [63:0] issue_ready_bits,
+    output wire [4:0] oldest_rob,
+`endif
     input wire clk, resetn,
     input wire [1:0] dispatch_count,
     input candidate_t dispatch[0:2],
@@ -37,6 +43,10 @@ module rename_rob (
     logic [4:0] cp_rob[0:3];
     logic [5:0] cp_map[0:3][0:31];
     logic [4:0] head,tail;
+`ifdef SCHOOL_OOO
+    assign issue_ready_bits = ready_bits;
+    assign oldest_rob = head;
+`endif
     typedef enum logic [2:0] {NORMAL,DRAIN,INIT,MAP,ROWS,CLEAN,FINISH} state_t;
     state_t state;
     logic [4:0] scan;
@@ -129,7 +139,7 @@ module rename_rob (
         commit_count=0; commit_open=normal_events; ci=0;
         for(integer l=0;l<3;l=l+1) begin
             commit[l]='0; ci=(int'(head)+l)%32;
-            if(l<int'(rob_count) && commit_open) begin
+            if(l<RETIRE_WIDTH && l<int'(rob_count) && commit_open) begin
                 if(!entries[ci].valid || !entries[ci].done || entries[ci].exception) commit_open=0;
                 else begin
                     commit[l].valid=1; commit[l].rob=ci;

@@ -1,8 +1,24 @@
+`ifdef SCHOOL_OOO
+import ooo_contract::*;
+`endif
 module decode #(
     parameter  inbus_width  = 148,
     parameter  outbus_width = 244,
     parameter  ISSUE        = 2   
 )(
+`ifdef SCHOOL_OOO
+    output wire [1:0]              ooo_dispatch_count,
+    output candidate_t             ooo_dispatch[0:2],
+    input wire [1:0]               ooo_dispatch_take,
+    input allocation_t             ooo_allocation[0:2],
+    input wire [4:0]               ooo_head_rob,
+    input wire [63:0]              ooo_phys_ready,
+    output logic [4:0]             ooo_iq_free,
+    output logic                   ooo_pick_valid,
+    output allocation_t            ooo_pick_id,
+    input wire                     ooo_start_fire,
+    input wire [31:0]              ooo_src0_value, ooo_src1_value,
+`endif
     input  wire                    clk,
     input  wire                    resetn,
     //control signal
@@ -69,7 +85,11 @@ module decode #(
 );
 localparam EXE_PAYLOAD_W = 243;
 
+`ifdef SCHOOL_OOO
+wire id_fire = 1'b0;  // Legacy positional redirects and issue are inactive.
+`else
 wire                    id_fire         = ID_valid & ID_ready_go & ~ID_need_cancel & ID_allow_in;
+`endif
 //------------------------{bus decode}begin-------------------------//
 // bus 拆成 valid 状态与 payload 存储：redirect/cancel/consume 只驱动 valid FF，
 // 不再进入 payload FF 的 CE（payload 仅在 reset/accept 时更新）
@@ -77,6 +97,15 @@ reg     [inbus_width-2:0] bus_payload [ISSUE - 1 : 0];
 reg                       bus_valid_r [ISSUE - 1 : 0];
 wire    [inbus_width-1:0] bus         [ISSUE - 1 : 0];
 reg                       bus_has_inst;//bus中有未完成的IF的指令
+`ifdef SCHOOL_OOO
+reg [inbus_width-1:0] dispatch_packet[0:1];
+reg [1:0] packet_count;
+wire simple_integer[ISSUE-1:0];
+wire packet_pop = ooo_dispatch_take != 0;
+wire packet_room = packet_count == 0 || (packet_count == 1 && packet_pop);
+wire unsupported_valid;
+wire [31:0] unsupported_pc, unsupported_inst;
+`endif
 
 integer                   k;
 // payload 存储：仅 reset/accept 更新；cancel/redirect/consume 不触碰 payload
@@ -188,8 +217,12 @@ wire                       consume_bus           = id_fire & bus_has_inst & ~pac
 wire                       accept_IF_in_bus      = IF_ID_valid & ID_allow_in & (~bus_has_inst | consume_for_accept);
 
 //output
+`ifdef SCHOOL_OOO
+assign ID_can_accept_IF = resetn && !ID_need_cancel && packet_room;
+`else
 assign                     ID_can_accept_IF      = (~bus_has_inst | consume_for_accept) &
                                                    ~(ID_need_cancel);
+`endif
 
 // 地址侧专用 hold_valid 副本：每个副本仅服务一条 rf_raddr 选择，降低地址选择锥的扇出与布线跨度
 (* keep = "true" *) reg hold_valid_raddr1_slot0;
@@ -263,8 +296,16 @@ always @(posedge clk) begin
 end
 
 //-------------------------{hold}end---------------------------------------------//
+`ifdef SCHOOL_OOO
+assign bus_eff[0] = packet_count == 0 ? '0 : dispatch_packet[0];
+assign bus_eff[1] = '0;
+`else
 assign  bus_eff[0] = hold_valid ? hold_bus : bus[0];
 assign  bus_eff[1] = hold_valid ? bus[0] : bus[1];
+`endif
+`ifdef SCHOOL_OOO
+wire [outbus_width-1:0] issued_payload;
+`endif
 genvar  gi;
 generate
     for (gi = 0; gi < ISSUE; gi = gi + 1) begin : gen_i 
@@ -377,6 +418,9 @@ generate
     inst_to_alu_resource #(
       .outbus_width         (EXE_PAYLOAD_W+1            )
     ) u_inst_to_alu (
+`ifdef SCHOOL_OOO
+        .simple_integer       (simple_integer[gi]),
+`endif
       .pc                   (pc[gi]                     ),
       .inst                 (inst[gi]                   ),
       .slot_valid           (slot_valid[gi]             ),
@@ -523,7 +567,11 @@ assign  pop_valid           = id_fire       & (slot_issue[0] & pop_need[0] |
 generate
     for (gi = 0; gi < ISSUE; gi = gi + 1) begin : gen_id_exe
         // 无效槽总线全零，保持原 ID→EXE1 接口语义
+`ifdef SCHOOL_OOO
+        assign ID_EXE1_bus[gi] = gi == 0 ? issued_payload : '0;
+`else
         assign ID_EXE1_bus[gi] = slot_issue[gi] ? {1'b1, exe_payload[gi]} : {outbus_width{1'b0}};
+`endif
     end
 endgenerate
 //------------------------{bus}end-------------------------//
@@ -555,4 +603,107 @@ always @(posedge clk) begin
     end
 end
 //------------------------{ready_go}end-------------------------//
+`ifdef SCHOOL_OOO
+// Dispatch one oldest instruction. Keep the second word of an accepted packet
+// until it is renamed; a stalled IQ must not lose or double-consume that word.
+wire incoming0 = IF_ID_bus[0][inbus_width-1];
+wire incoming1 = IF_ID_bus[1][inbus_width-1];
+always @(posedge clk) begin
+    if (!resetn || ID_need_cancel) begin
+        packet_count <= 0;
+    end else if (IF_ID_valid && ID_can_accept_IF) begin
+        dispatch_packet[0] <= incoming0 ? IF_ID_bus[0] : IF_ID_bus[1];
+        dispatch_packet[1] <= IF_ID_bus[1];
+        packet_count <= {1'b0, incoming0} + {1'b0, incoming1};
+    end else if (packet_pop) begin
+        dispatch_packet[0] <= dispatch_packet[1];
+        packet_count <= packet_count - 1'b1;
+    end
+end
+
+assign unsupported_valid = packet_count != 0 && !simple_integer[0];
+assign unsupported_pc = pc[0];
+assign unsupported_inst = inst[0];
+assign ooo_dispatch_count = resetn && !ID_need_cancel &&
+                            packet_count != 0 && simple_integer[0] ? 1 : 0;
+always @* begin
+    ooo_dispatch[0] = '0;
+    ooo_dispatch[0].pc = pc[0];
+    ooo_dispatch[0].src_use = {ID_need_src2_withST[0], ID_need_alu1_rj[0]};
+    ooo_dispatch[0].src0 = pre_raddr1_eff[0];
+    ooo_dispatch[0].src1 = pre_raddr2_eff[0];
+    ooo_dispatch[0].dst_write = rf_gr_we[0];
+    ooo_dispatch[0].dst = rf_dest[0];
+    ooo_dispatch[1] = '0;
+    ooo_dispatch[2] = '0;
+end
+
+reg [15:0] iq_valid;
+allocation_t iq_identity[0:15];
+wire [4:0] iq_rob[0:15];
+reg [EXE_PAYLOAD_W-1:0] iq_control[0:15];
+reg [1:0] iq_register_operands[0:15];
+genvar row;
+generate for(row=0;row<16;row=row+1) begin: iq_tags
+    assign iq_rob[row] = iq_identity[row].rob;
+end endgenerate
+reg [3:0] free_row, issue_row;
+reg [4:0] oldest_age;
+function automatic [4:0] rob_age(input [4:0] tag, input [4:0] head);
+    rob_age = tag - head;
+endfunction
+
+always @* begin
+    ooo_iq_free = 0;
+    free_row = 0;
+    issue_row = 0;
+    oldest_age = 0;
+    ooo_pick_valid = 0;
+    for (integer q=0; q<16; q=q+1) begin
+        if (!iq_valid[q]) begin
+            if (ooo_iq_free == 0) free_row = q[3:0];
+            ooo_iq_free = ooo_iq_free + 1'b1;
+        end else if (ooo_phys_ready[iq_identity[q].src0] &&
+                     ooo_phys_ready[iq_identity[q].src1] &&
+                     (!ooo_pick_valid || rob_age(iq_rob[q],ooo_head_rob) < oldest_age)) begin
+            ooo_pick_valid = 1;
+            issue_row = q[3:0];
+            oldest_age = rob_age(iq_rob[q],ooo_head_rob);
+        end
+    end
+end
+always @* begin
+    ooo_pick_id = '0;
+    if (ooo_pick_valid) ooo_pick_id = iq_identity[issue_row];
+end
+always @(posedge clk) begin
+    if (!resetn) begin
+        iq_valid <= 0;
+    end else begin
+        if (ooo_start_fire) iq_valid[issue_row] <= 1'b0;
+        if (packet_pop) begin
+            iq_valid[free_row] <= 1'b1;
+            iq_identity[free_row] <= ooo_allocation[0];
+            iq_control[free_row] <= exe_payload[0];
+            iq_register_operands[free_row] <= {ID_need_alu2_rk[0], ID_need_alu1_rj[0]};
+        end
+    end
+end
+
+// The original EXE1 slot layout is shared with its existing capture mux.
+// Rewrite only the architectural read operands; immediates stay decoded.
+reg [outbus_width-1:0] operand_packet;
+always @* begin
+    operand_packet = '0;
+    if (ooo_pick_valid) begin
+        operand_packet = {1'b1, iq_control[issue_row]};
+        operand_packet[210:179] = ooo_src1_value;
+        operand_packet[56:25]   = ooo_src0_value;
+        if (iq_register_operands[issue_row][0]) operand_packet[159:128] = ooo_src0_value;
+        if (iq_register_operands[issue_row][1]) operand_packet[127:96] = ooo_src1_value;
+    end
+end
+assign issued_payload = operand_packet;
+`endif
+
 endmodule
