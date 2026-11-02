@@ -121,7 +121,12 @@ assign ID_EXE1_valid = ooo_pick_valid && ooo_start_ready[0];
 assign  ID_EXE1_valid       = ID_valid & ID_ready_go;
 `endif
 assign  EXE1_EXE2_valid     = EXE1_valid & EXE1_ready_go & ~EXE1_need_cancel;
+`ifdef SCHOOL_OOO
+// An accepted LW belongs to its reserved completion slot, not legacy MEM/WB.
+assign  EXE2_MEM_valid      = EXE2_valid && EXE2_MEM_fire && !ooo_exe2_load;
+`else
 assign  EXE2_MEM_valid      = EXE2_valid & EXE2_MEM_fire;
+`endif
 assign  MEM_WB_valid        = MEM_valid & MEM_ready_go;
 //------------------------{5-stage pipeline control signals assignment}end-------------------------//
 
@@ -151,7 +156,12 @@ allocation_t ooo_allocation[0:2];
 allocation_t ooo_pick_id;
 wire [4:0] ooo_iq_free, ooo_head_rob;
 wire [63:0] ooo_phys_ready;
-wire ooo_pick_valid;
+wire ooo_pick_valid, ooo_pick_load, ooo_exe2_load, ooo_load_mmio_blocked;
+wire [7:0] ooo_load_fault_code;
+wire [31:0] ooo_load_vaddr;
+wire ooo_recovery_accept;
+recovery_t ooo_recovery_event;
+reg ooo_fault_halted;
 wire [2:0] ooo_start_ready, ooo_start_accept, ooo_complete_ready, ooo_complete_accept;
 wire [4:0] ooo_start_rob[0:2];
 wire [5:0] ooo_read_addr[0:5];
@@ -164,6 +174,92 @@ wire [ISSUE-1:0] ooo_wb_valid;
 wire [31:0] ooo_wb_data[ISSUE-1:0];
 wire [1:0] ooo_no_forward[ISSUE-1:0];
 wire ooo_complete_valid = tag_wb.valid && ooo_wb_valid[0];
+
+// Program-order LSQ reservations persist through retirement. With one
+// untagged read port only the head LW can issue; younger integers remain eligible.
+reg [4:0] load_rob_queue[0:7];
+reg [2:0] load_head, load_tail;
+reg [3:0] ooo_lsq_count;
+wire [3:0] ooo_lsq_free = 4'd8 - ooo_lsq_count;
+wire [4:0] ooo_oldest_load_rob = load_rob_queue[load_head];
+wire load_allocate = (ooo_dispatch_take != 0) && ooo_dispatch[0].needs_lsq;
+wire load_retire = (ooo_lsq_count != 0) && ooo_commit[0].valid &&
+                   (ooo_commit[0].rob == ooo_oldest_load_rob);
+always @(posedge clk) begin
+    if (!resetn || ooo_recovery_accept) begin
+        load_head <= 0;
+        load_tail <= 0;
+        ooo_lsq_count <= 0;
+    end else begin
+        if (load_allocate) begin
+            load_rob_queue[load_tail] <= ooo_allocation[0].rob;
+            load_tail <= load_tail + 1'b1;
+        end
+        if (load_retire) load_head <= load_head + 1'b1;
+        case ({load_allocate,load_retire})
+            2'b10: ooo_lsq_count <= ooo_lsq_count + 1'b1;
+            2'b01: ooo_lsq_count <= ooo_lsq_count - 1'b1;
+            default: ;
+        endcase
+    end
+end
+
+// Keep the one physical response reservation from AGU acceptance through
+// writeback. data_ok cannot be backpressured; an integer may complete with it.
+typedef enum logic [1:0] {LOAD_IDLE, LOAD_ADDRESS, LOAD_WAIT, LOAD_RESULT} load_state_t;
+load_state_t load_state;
+allocation_t load_owner_id;
+reg [31:0] load_value, load_fault_address;
+reg [7:0] load_exception_code;
+reg load_failed;
+wire ooo_load_can_start = (load_state == LOAD_IDLE) && (ooo_lsq_count != 0);
+wire ooo_load_start = ooo_start_accept[0] && ooo_pick_load;
+wire ooo_integer_start = ooo_start_accept[0] && !ooo_pick_load;
+wire ooo_load_req_fire = data_sram_req && data_sram_addr_ok && ooo_exe2_load;
+wire ooo_load_rsp_fire = data_sram_data_ok && ((load_state == LOAD_WAIT) || ooo_load_req_fire);
+wire ooo_load_fault_fire = (load_state == LOAD_ADDRESS) && ooo_exe2_load && EXE2_ex && EXE2_allow_in;
+wire ooo_load_complete_valid = (load_state == LOAD_RESULT);
+always @(posedge clk) begin
+    if (!resetn) begin
+        load_state <= LOAD_IDLE;
+        load_owner_id <= '0;
+        load_failed <= 0;
+        load_exception_code <= 0;
+        load_fault_address <= 0;
+        load_value <= 0;
+        ooo_fault_halted <= 0;
+    end else begin
+        // The software trap vector is a later milestone. Keep the recovered
+        // machine stopped at its precise fault boundary until a cold reset.
+        if (ooo_recovery_accept) ooo_fault_halted <= 1;
+        case (load_state)
+            LOAD_IDLE: if (ooo_load_start) begin
+                load_owner_id <= ooo_pick_id;
+                load_failed <= 0;
+                load_exception_code <= 0;
+                load_fault_address <= 0;
+                load_state <= LOAD_ADDRESS;
+            end
+            LOAD_ADDRESS: if (ooo_load_fault_fire) begin
+                load_failed <= 1;
+                load_exception_code <= ooo_load_fault_code;
+                load_fault_address <= ooo_load_vaddr;
+                load_value <= 0;
+                load_state <= LOAD_RESULT;
+            end else if (ooo_load_req_fire) begin
+                if (ooo_load_rsp_fire) begin
+                    load_value <= data_sram_rdata;
+                    load_state <= LOAD_RESULT;
+                end else load_state <= LOAD_WAIT;
+            end
+            LOAD_WAIT: if (ooo_load_rsp_fire) begin
+                load_value <= data_sram_rdata;
+                load_state <= LOAD_RESULT;
+            end
+            LOAD_RESULT: if (ooo_complete_accept[1]) load_state <= LOAD_IDLE;
+        endcase
+    end
+end
 
 assign ooo_start_rob[0] = ooo_pick_id.rob;
 assign ooo_start_rob[1] = '0;
@@ -182,22 +278,29 @@ always @* begin
     ooo_complete[0].pdst = tag_wb.pnew;
     ooo_complete[0].value = tag_wb.dst_valid ? ooo_wb_data[0] : 0;
     ooo_complete[1] = '0;
+    ooo_complete[1].rob = load_owner_id.rob;
+    ooo_complete[1].dst_valid = load_owner_id.dst_valid;
+    ooo_complete[1].pdst = load_owner_id.pnew;
+    ooo_complete[1].value = load_owner_id.dst_valid ? load_value : 0;
+    ooo_complete[1].exception = load_failed;
+    ooo_complete[1].code = load_exception_code;
+    ooo_complete[1].info = load_fault_address;
     ooo_complete[2] = '0;
 end
 rename_rob #(.RETIRE_WIDTH(1)) u_rename_rob (
     .clk(clk), .resetn(resetn),
     .dispatch_count(ooo_dispatch_count), .dispatch(ooo_dispatch),
-    .iq_free(ooo_iq_free), .lsq_free(4'd0),
+    .iq_free(ooo_iq_free), .lsq_free(ooo_lsq_free),
     .dispatch_take(ooo_dispatch_take), .allocation(ooo_allocation),
     .issue_ready_bits(ooo_phys_ready), .oldest_rob(ooo_head_rob),
     .start_valid({2'b00, ooo_pick_valid && EXE1_allow_in}),
     .start_rob(ooo_start_rob), .start_ready(ooo_start_ready), .start_accept(ooo_start_accept),
-    .complete_valid({2'b00, ooo_complete_valid}), .complete(ooo_complete),
+    .complete_valid({1'b0, ooo_load_complete_valid, ooo_complete_valid}), .complete(ooo_complete),
     .complete_ready(ooo_complete_ready), .complete_accept(ooo_complete_accept),
     .read_addr(ooo_read_addr), .read_data(ooo_read_data), .read_ready(),
     .commit_count(ooo_commit_count), .commit(ooo_commit),
-    .branch_valid(1'b0), .branch_rob(5'd0), .branch_ready(), .recovery_accept(),
-    .recovery_event(), .recovery_busy(), .recovery_done(), .recovery_info(),
+    .branch_valid(1'b0), .branch_rob(5'd0), .branch_ready(), .recovery_accept(ooo_recovery_accept),
+    .recovery_event(ooo_recovery_event), .recovery_busy(), .recovery_done(), .recovery_info(),
     .rob_count(), .token_count(), .checkpoint_count(), .free_count()
 );
 
@@ -1290,6 +1393,8 @@ decode #(
     .ooo_dispatch_count(ooo_dispatch_count), .ooo_dispatch(ooo_dispatch),
     .ooo_dispatch_take(ooo_dispatch_take), .ooo_allocation(ooo_allocation),
     .ooo_head_rob(ooo_head_rob), .ooo_phys_ready(ooo_phys_ready), .ooo_iq_free(ooo_iq_free),
+    .ooo_load_can_start(ooo_load_can_start), .ooo_oldest_load_rob(ooo_oldest_load_rob),
+    .ooo_pick_load(ooo_pick_load), .ooo_recovery_clear(ooo_recovery_accept), .ooo_fault_halted(ooo_fault_halted),
     .ooo_pick_valid(ooo_pick_valid), .ooo_pick_id(ooo_pick_id), .ooo_start_fire(ooo_start_accept[0]),
     .ooo_src0_value(ooo_read_data[0]), .ooo_src1_value(ooo_read_data[1]),
 `endif
@@ -1458,6 +1563,10 @@ exe2 #(
     //ex
     .older_ex_for_exe2       (older_ex_for_exe2       ),
     .EXE2_ex                 (EXE2_ex                 ),
+`ifdef SCHOOL_OOO
+    .ooo_exe2_load(ooo_exe2_load), .ooo_load_fault_code(ooo_load_fault_code),
+    .ooo_load_vaddr(ooo_load_vaddr), .ooo_load_mmio_blocked(ooo_load_mmio_blocked),
+`endif
     //handshake
     .data_sram_req           (data_sram_req           ),
     .data_sram_wr            (data_sram_wr            ),

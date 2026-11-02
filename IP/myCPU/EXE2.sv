@@ -30,6 +30,12 @@ module exe2 #(
     //ex_cancel 取消write              exe2
     input  wire                    older_ex_for_exe2,
     output wire                    EXE2_ex,
+`ifdef SCHOOL_OOO
+    output wire                    ooo_exe2_load,
+    output wire [7:0]              ooo_load_fault_code,
+    output wire [31:0]             ooo_load_vaddr,
+    output wire                    ooo_load_mmio_blocked,
+`endif
     //handshake                        exe2
     output wire                    data_sram_req,
     output wire                    data_sram_wr, // 1表示write 0表示read
@@ -265,7 +271,28 @@ assign  LLbit_wdata = ll_finish;  // LL置1写完后SC清零
 //------------------------{ll&sc}end-------------------------//\
 
 //------------------------{dataRAM handshake}begin-------------------------//
-assign  data_sram_req = dram_hit_any & (res_from_mem[dram_index] | mem_we[dram_index])
+`ifdef SCHOOL_OOO
+// Classification follows the physical address selected by existing DA/DMW/TLB logic.
+// All five M01 windows of axi_crossbar_2x3 route to ordinary RAM.
+// An MMIO/unknown address remains held at EXE2 for a future serializing path.
+assign ooo_exe2_load = EXE2_valid && slot_valid_from_exe1[0] && res_from_mem[0];
+wire ooo_ram_address = (data_sram_addr[31:24] == 8'h1c) ||
+                       (data_sram_addr[31:30] == 2'b01) ||
+                       (data_sram_addr[31:30] == 2'b11) ||
+                       (data_sram_addr[31:29] == 3'b100) ||
+                       (data_sram_addr[31:28] == 4'h0);
+assign ooo_load_mmio_blocked = ooo_exe2_load && !EXE2_slot_ex[0] && !ooo_ram_address;
+assign ooo_load_vaddr = alu_result_with_rdct[0];
+assign ooo_load_fault_code = ex_ALE[0]            ? {2'b00,`ECODE_ALE}  :
+                             ex_tlb_plv1[0]       ? {2'b00,`ECODE_PPI}  :
+                             ex_tlb_reload1[0]    ? {2'b00,`ECODE_TLBR} :
+                             ex_tlb_ld_unvalid[0] ? {2'b00,`ECODE_PIL}  : 8'b0;
+`endif
+assign  data_sram_req =
+`ifdef SCHOOL_OOO
+                                     !ooo_load_mmio_blocked &&
+`endif
+                                     dram_hit_any & (res_from_mem[dram_index] | mem_we[dram_index])
                                      & (~req_without_dataok | data_sram_data_ok)
                                      & MEM_allow_in & ~(inst_sc_w[dram_index] & ~sc_success)
                                      & ~EXE2_slot_ex[dram_index] & ~(dram_index & EXE2_slot_ex[0])

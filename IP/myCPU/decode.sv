@@ -13,6 +13,10 @@ module decode #(
     input allocation_t             ooo_allocation[0:2],
     input wire [4:0]               ooo_head_rob,
     input wire [63:0]              ooo_phys_ready,
+    input wire                     ooo_load_can_start,
+    input wire [4:0]               ooo_oldest_load_rob,
+    input wire                     ooo_recovery_clear, ooo_fault_halted,
+    output logic                   ooo_pick_load,
     output logic [4:0]             ooo_iq_free,
     output logic                   ooo_pick_valid,
     output allocation_t            ooo_pick_id,
@@ -101,6 +105,7 @@ reg                       bus_has_inst;//bus中有未完成的IF的指令
 reg [inbus_width-1:0] dispatch_packet[0:1];
 reg [1:0] packet_count;
 wire simple_integer[ISSUE-1:0];
+wire word_load[ISSUE-1:0];
 wire packet_pop = ooo_dispatch_take != 0;
 wire packet_room = packet_count == 0 || (packet_count == 1 && packet_pop);
 wire unsupported_valid;
@@ -420,6 +425,7 @@ generate
     ) u_inst_to_alu (
 `ifdef SCHOOL_OOO
         .simple_integer       (simple_integer[gi]),
+      .word_load            (word_load[gi]),
 `endif
       .pc                   (pc[gi]                     ),
       .inst                 (inst[gi]                   ),
@@ -609,7 +615,7 @@ end
 wire incoming0 = IF_ID_bus[0][inbus_width-1];
 wire incoming1 = IF_ID_bus[1][inbus_width-1];
 always @(posedge clk) begin
-    if (!resetn || ID_need_cancel) begin
+    if (!resetn || ID_need_cancel || ooo_recovery_clear || ooo_fault_halted) begin
         packet_count <= 0;
     end else if (IF_ID_valid && ID_can_accept_IF) begin
         dispatch_packet[0] <= incoming0 ? IF_ID_bus[0] : IF_ID_bus[1];
@@ -621,11 +627,12 @@ always @(posedge clk) begin
     end
 end
 
-assign unsupported_valid = packet_count != 0 && !simple_integer[0];
+wire dispatch_supported = simple_integer[0] || word_load[0];
+assign unsupported_valid = packet_count != 0 && !dispatch_supported;
 assign unsupported_pc = pc[0];
 assign unsupported_inst = inst[0];
 assign ooo_dispatch_count = resetn && !ID_need_cancel &&
-                            packet_count != 0 && simple_integer[0] ? 1 : 0;
+                            !ooo_fault_halted && packet_count != 0 && dispatch_supported ? 1 : 0;
 always @* begin
     ooo_dispatch[0] = '0;
     ooo_dispatch[0].pc = pc[0];
@@ -634,11 +641,12 @@ always @* begin
     ooo_dispatch[0].src1 = pre_raddr2_eff[0];
     ooo_dispatch[0].dst_write = rf_gr_we[0];
     ooo_dispatch[0].dst = rf_dest[0];
+    ooo_dispatch[0].needs_lsq = word_load[0];
     ooo_dispatch[1] = '0;
     ooo_dispatch[2] = '0;
 end
 
-reg [15:0] iq_valid;
+reg [15:0] iq_valid, iq_is_load;
 allocation_t iq_identity[0:15];
 wire [4:0] iq_rob[0:15];
 reg [EXE_PAYLOAD_W-1:0] iq_control[0:15];
@@ -665,6 +673,7 @@ always @* begin
             ooo_iq_free = ooo_iq_free + 1'b1;
         end else if (ooo_phys_ready[iq_identity[q].src0] &&
                      ooo_phys_ready[iq_identity[q].src1] &&
+                     (!iq_is_load[q] || (ooo_load_can_start && iq_rob[q] == ooo_oldest_load_rob)) &&
                      (!ooo_pick_valid || rob_age(iq_rob[q],ooo_head_rob) < oldest_age)) begin
             ooo_pick_valid = 1;
             issue_row = q[3:0];
@@ -673,17 +682,19 @@ always @* begin
     end
 end
 always @* begin
+    ooo_pick_load = ooo_pick_valid && iq_is_load[issue_row];
     ooo_pick_id = '0;
     if (ooo_pick_valid) ooo_pick_id = iq_identity[issue_row];
 end
 always @(posedge clk) begin
-    if (!resetn) begin
+    if (!resetn || ooo_recovery_clear) begin
         iq_valid <= 0;
     end else begin
         if (ooo_start_fire) iq_valid[issue_row] <= 1'b0;
         if (packet_pop) begin
             iq_valid[free_row] <= 1'b1;
             iq_identity[free_row] <= ooo_allocation[0];
+            iq_is_load[free_row] <= word_load[0];
             iq_control[free_row] <= exe_payload[0];
             iq_register_operands[free_row] <= {ID_need_alu2_rk[0], ID_need_alu1_rj[0]};
         end

@@ -3,6 +3,7 @@ module inst_to_alu_resource #(
 )(
 `ifdef SCHOOL_OOO
     output wire                    simple_integer,
+    output wire                    word_load,
 `endif
     input  wire [31:0]             pc,
     input  wire [31:0]             inst,
@@ -692,8 +693,10 @@ assign  exe_payload = {
 
 `ifdef SCHOOL_OOO
 // Carry this class across the decode boundary. The queue only sees decoded controls.
-assign simple_integer = !ex_INE && !ex_IPE && !ex_ADEF && !ex_tlb_reload0 &&
-    !ex_tlb_preif_unvalid && !ex_tlb_plv0 && !has_int &&
+wire school_decode_ok = !ex_INE && !ex_IPE && !ex_ADEF && !ex_tlb_reload0 &&
+    !ex_tlb_preif_unvalid && !ex_tlb_plv0 && !has_int;
+assign word_load = school_decode_ok && inst_ld_w;
+assign simple_integer = school_decode_ok &&
     (inst_add_w || inst_sub_w || inst_addi_w || inst_and || inst_or || inst_xor ||
      inst_andi || inst_ori || inst_xori || inst_slli_w || inst_srli_w ||
      inst_slt || inst_lu12i_w);
