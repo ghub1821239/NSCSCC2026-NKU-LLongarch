@@ -14,6 +14,11 @@ module decode #(
     input wire [4:0]               ooo_head_rob,
     input wire [63:0]              ooo_phys_ready,
     input wire                     ooo_load_can_start,
+    input wire                     ooo_store_can_start,
+    input wire [2:0]               ooo_lsq_tail,
+    output wire                    ooo_dispatch_store,
+    output logic                   ooo_pick_store,
+    output wire [2:0]              ooo_pick_lsq,
     input wire [4:0]               ooo_oldest_load_rob,
     input wire                     ooo_recovery_clear, ooo_fault_halted,
     output logic                   ooo_pick_load,
@@ -105,7 +110,7 @@ reg                       bus_has_inst;//bus中有未完成的IF的指令
 reg [inbus_width-1:0] dispatch_packet[0:1];
 reg [1:0] packet_count;
 wire simple_integer[ISSUE-1:0];
-wire word_load[ISSUE-1:0];
+wire word_load[ISSUE-1:0], word_store[ISSUE-1:0];
 wire packet_pop = ooo_dispatch_take != 0;
 wire packet_room = packet_count == 0 || (packet_count == 1 && packet_pop);
 wire unsupported_valid;
@@ -426,6 +431,7 @@ generate
 `ifdef SCHOOL_OOO
         .simple_integer       (simple_integer[gi]),
       .word_load            (word_load[gi]),
+      .word_store           (word_store[gi]),
 `endif
       .pc                   (pc[gi]                     ),
       .inst                 (inst[gi]                   ),
@@ -627,7 +633,8 @@ always @(posedge clk) begin
     end
 end
 
-wire dispatch_supported = simple_integer[0] || word_load[0];
+wire dispatch_supported = simple_integer[0] || word_load[0] || word_store[0];
+assign ooo_dispatch_store = word_store[0];
 assign unsupported_valid = packet_count != 0 && !dispatch_supported;
 assign unsupported_pc = pc[0];
 assign unsupported_inst = inst[0];
@@ -641,12 +648,13 @@ always @* begin
     ooo_dispatch[0].src1 = pre_raddr2_eff[0];
     ooo_dispatch[0].dst_write = rf_gr_we[0];
     ooo_dispatch[0].dst = rf_dest[0];
-    ooo_dispatch[0].needs_lsq = word_load[0];
+    ooo_dispatch[0].needs_lsq = word_load[0] || word_store[0];
     ooo_dispatch[1] = '0;
     ooo_dispatch[2] = '0;
 end
 
-reg [15:0] iq_valid, iq_is_load;
+reg [15:0] iq_valid, iq_is_load, iq_is_store;
+reg [2:0] iq_lsq[0:15];
 allocation_t iq_identity[0:15];
 wire [4:0] iq_rob[0:15];
 reg [EXE_PAYLOAD_W-1:0] iq_control[0:15];
@@ -656,6 +664,7 @@ generate for(row=0;row<16;row=row+1) begin: iq_tags
     assign iq_rob[row] = iq_identity[row].rob;
 end endgenerate
 reg [3:0] free_row, issue_row;
+assign ooo_pick_lsq = iq_lsq[issue_row];
 reg [4:0] oldest_age;
 function automatic [4:0] rob_age(input [4:0] tag, input [4:0] head);
     rob_age = tag - head;
@@ -674,6 +683,7 @@ always @* begin
         end else if (ooo_phys_ready[iq_identity[q].src0] &&
                      ooo_phys_ready[iq_identity[q].src1] &&
                      (!iq_is_load[q] || (ooo_load_can_start && iq_rob[q] == ooo_oldest_load_rob)) &&
+                     (!iq_is_store[q] || ooo_store_can_start) &&
                      (!ooo_pick_valid || rob_age(iq_rob[q],ooo_head_rob) < oldest_age)) begin
             ooo_pick_valid = 1;
             issue_row = q[3:0];
@@ -683,6 +693,7 @@ always @* begin
 end
 always @* begin
     ooo_pick_load = ooo_pick_valid && iq_is_load[issue_row];
+    ooo_pick_store = ooo_pick_valid && iq_is_store[issue_row];
     ooo_pick_id = '0;
     if (ooo_pick_valid) ooo_pick_id = iq_identity[issue_row];
 end
@@ -695,6 +706,8 @@ always @(posedge clk) begin
             iq_valid[free_row] <= 1'b1;
             iq_identity[free_row] <= ooo_allocation[0];
             iq_is_load[free_row] <= word_load[0];
+            iq_is_store[free_row] <= word_store[0];
+            iq_lsq[free_row] <= ooo_lsq_tail;
             iq_control[free_row] <= exe_payload[0];
             iq_register_operands[free_row] <= {ID_need_alu2_rk[0], ID_need_alu1_rj[0]};
         end

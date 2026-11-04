@@ -123,7 +123,7 @@ assign  ID_EXE1_valid       = ID_valid & ID_ready_go;
 assign  EXE1_EXE2_valid     = EXE1_valid & EXE1_ready_go & ~EXE1_need_cancel;
 `ifdef SCHOOL_OOO
 // An accepted LW belongs to its reserved completion slot, not legacy MEM/WB.
-assign  EXE2_MEM_valid      = EXE2_valid && EXE2_MEM_fire && !ooo_exe2_load;
+assign  EXE2_MEM_valid      = EXE2_valid && EXE2_MEM_fire && !ooo_exe2_load && !ooo_exe2_store;
 `else
 assign  EXE2_MEM_valid      = EXE2_valid & EXE2_MEM_fire;
 `endif
@@ -157,6 +157,12 @@ allocation_t ooo_pick_id;
 wire [4:0] ooo_iq_free, ooo_head_rob;
 wire [63:0] ooo_phys_ready;
 wire ooo_pick_valid, ooo_pick_load, ooo_exe2_load, ooo_load_mmio_blocked;
+wire ooo_dispatch_store, ooo_pick_store, ooo_exe2_store, ooo_store_permitted;
+wire [2:0] ooo_pick_lsq;
+wire ooo_agu_req;
+wire [31:0] ooo_agu_addr, ooo_agu_wdata;
+wire [3:0] ooo_agu_wstrb;
+wire [1:0] ooo_agu_size;
 wire [7:0] ooo_load_fault_code;
 wire [31:0] ooo_load_vaddr;
 wire ooo_recovery_accept;
@@ -175,27 +181,82 @@ wire [31:0] ooo_wb_data[ISSUE-1:0];
 wire [1:0] ooo_no_forward[ISSUE-1:0];
 wire ooo_complete_valid = tag_wb.valid && ooo_wb_valid[0];
 
-// Program-order LSQ reservations persist through retirement. With one
-// untagged read port only the head LW can issue; younger integers remain eligible.
+// Program-order memory reservations persist through retirement. Stores prepare
+// in their own reserved rows; loads issue only at the head after committed writes drain.
 reg [4:0] load_rob_queue[0:7];
 reg [2:0] load_head, load_tail;
+typedef struct packed {
+    logic [4:0] rob;
+    logic [31:0] addr, wdata;
+    logic [3:0] wstrb;
+    logic [1:0] size, mat;
+} store_payload_t;
+reg [7:0] lsq_is_store, lsq_prepared, lsq_permitted;
+store_payload_t lsq_store[0:7], fifo_rows[0:3];
+reg [1:0] fifo_head, fifo_tail;
+reg [2:0] fifo_count;
+reg store_sent;
+typedef enum logic [1:0] {STORE_IDLE, STORE_ADDRESS, STORE_RESULT} store_state_t;
+store_state_t store_state;
+allocation_t store_owner_id;
+reg [2:0] store_owner_lsq;
+reg store_failed;
+reg [7:0] store_code;
+reg [31:0] store_bad_vaddr;
 reg [3:0] ooo_lsq_count;
 wire [3:0] ooo_lsq_free = 4'd8 - ooo_lsq_count;
 wire [4:0] ooo_oldest_load_rob = load_rob_queue[load_head];
 wire load_allocate = (ooo_dispatch_take != 0) && ooo_dispatch[0].needs_lsq;
 wire load_retire = (ooo_lsq_count != 0) && ooo_commit[0].valid &&
                    (ooo_commit[0].rob == ooo_oldest_load_rob);
+wire mem_head_match = (ooo_lsq_count != 0) && ooo_oldest_load_rob == ooo_head_rob;
+wire store_selected = fifo_count != 0;
+wire store_addr_fire = store_selected && data_sram_req && data_sram_addr_ok;
+wire store_rsp_fire = store_selected && data_sram_data_ok && (store_sent || store_addr_fire);
+wire store_credit = (fifo_count < 4) || store_rsp_fire;
+wire store_retire_ready = lsq_prepared[load_head] && lsq_permitted[load_head] && store_credit;
+wire store_push = load_retire && lsq_is_store[load_head];
+wire ooo_store_can_start = (store_state == STORE_IDLE);
+wire ooo_store_start = ooo_start_accept[0] && ooo_pick_store;
+wire store_prepare_fire = (store_state == STORE_ADDRESS) && ooo_exe2_store && EXE2_allow_in &&
+                          tag_exe2.valid && tag_exe2.rob == store_owner_id.rob;
+wire ooo_store_complete_valid = (store_state == STORE_RESULT);
+store_payload_t calculated_store;
+always @* begin
+    calculated_store.rob   = store_owner_id.rob;
+    calculated_store.addr  = ooo_agu_addr;
+    calculated_store.wdata = ooo_agu_wdata;
+    calculated_store.wstrb = ooo_agu_wstrb;
+    calculated_store.size  = ooo_agu_size;
+    calculated_store.mat   = data_mat;
+end
 always @(posedge clk) begin
     if (!resetn || ooo_recovery_accept) begin
         load_head <= 0;
         load_tail <= 0;
         ooo_lsq_count <= 0;
+        lsq_is_store <= 0;
+        lsq_prepared <= 0;
+        lsq_permitted <= 0;
     end else begin
         if (load_allocate) begin
+            lsq_is_store[load_tail] <= ooo_dispatch_store;
+            lsq_prepared[load_tail] <= 0;
+            lsq_permitted[load_tail] <= 0;
             load_rob_queue[load_tail] <= ooo_allocation[0].rob;
             load_tail <= load_tail + 1'b1;
         end
-        if (load_retire) load_head <= load_head + 1'b1;
+        if (store_prepare_fire) begin
+            lsq_store[store_owner_lsq] <= calculated_store;
+            lsq_prepared[store_owner_lsq] <= 1;
+            lsq_permitted[store_owner_lsq] <= ooo_store_permitted;
+        end
+        if (load_retire) begin
+            lsq_prepared[load_head] <= 0;
+            lsq_permitted[load_head] <= 0;
+            lsq_is_store[load_head] <= 0;
+            load_head <= load_head + 1'b1;
+        end
         case ({load_allocate,load_retire})
             2'b10: ooo_lsq_count <= ooo_lsq_count + 1'b1;
             2'b01: ooo_lsq_count <= ooo_lsq_count - 1'b1;
@@ -203,6 +264,65 @@ always @(posedge clk) begin
         endcase
     end
 end
+
+// The speculative SW token ends on its tagged completion, regardless of later
+// retirement, MMIO permission or FIFO space. Recovery can therefore drain it.
+always @(posedge clk) begin
+    if (!resetn) begin
+        store_state <= STORE_IDLE;
+        store_owner_id <= '0;
+        store_owner_lsq <= 0;
+        store_failed <= 0;
+        store_code <= 0;
+        store_bad_vaddr <= 0;
+    end else case (store_state)
+        STORE_IDLE: if (ooo_store_start) begin
+            store_owner_id <= ooo_pick_id;
+            store_owner_lsq <= ooo_pick_lsq;
+            store_state <= STORE_ADDRESS;
+        end
+        STORE_ADDRESS: if (store_prepare_fire) begin
+            store_failed <= EXE2_ex;
+            store_code <= EXE2_ex ? ooo_load_fault_code : 0;
+            store_bad_vaddr <= EXE2_ex ? ooo_load_vaddr : 0;
+            store_state <= STORE_RESULT;
+        end
+        STORE_RESULT: if (ooo_complete_accept[2]) store_state <= STORE_IDLE;
+        default: store_state <= STORE_IDLE;
+    endcase
+end
+
+// The FIFO contains only irrevocably retired stores. Keep its payload through
+// address backpressure and the corresponding response, even after a younger fault.
+always @(posedge clk) begin
+    if (!resetn) begin
+        fifo_head <= 0;
+        fifo_tail <= 0;
+        fifo_count <= 0;
+        store_sent <= 0;
+    end else begin
+        if (store_push) begin
+            fifo_rows[fifo_tail] <= lsq_store[load_head];
+            fifo_tail <= fifo_tail + 1'b1;
+        end
+        if (store_rsp_fire) begin
+            store_sent <= 0;
+            fifo_head <= fifo_head + 1'b1;
+        end else if (store_addr_fire) store_sent <= 1;
+        case ({store_push, store_rsp_fire})
+            2'b10: fifo_count <= fifo_count + 1'b1;
+            2'b01: fifo_count <= fifo_count - 1'b1;
+            default: ;
+        endcase
+    end
+end
+wire issue_fifo_write = resetn && store_selected && !store_sent;
+assign data_sram_req   = store_selected ? issue_fifo_write : ooo_agu_req;
+assign data_sram_wr    = issue_fifo_write;
+assign data_sram_wstrb = issue_fifo_write ? fifo_rows[fifo_head].wstrb : 4'b0;
+assign data_sram_wdata = store_selected ? fifo_rows[fifo_head].wdata : ooo_agu_wdata;
+assign data_sram_size  = store_selected ? fifo_rows[fifo_head].size : ooo_agu_size;
+assign data_sram_addr  = store_selected ? fifo_rows[fifo_head].addr : ooo_agu_addr;
 
 // Keep the one physical response reservation from AGU acceptance through
 // writeback. data_ok cannot be backpressured; an integer may complete with it.
@@ -212,11 +332,11 @@ allocation_t load_owner_id;
 reg [31:0] load_value, load_fault_address;
 reg [7:0] load_exception_code;
 reg load_failed;
-wire ooo_load_can_start = (load_state == LOAD_IDLE) && (ooo_lsq_count != 0);
+wire ooo_load_can_start = (load_state == LOAD_IDLE) && (ooo_lsq_count != 0) && !lsq_is_store[load_head] && !store_selected;
 wire ooo_load_start = ooo_start_accept[0] && ooo_pick_load;
-wire ooo_integer_start = ooo_start_accept[0] && !ooo_pick_load;
-wire ooo_load_req_fire = data_sram_req && data_sram_addr_ok && ooo_exe2_load;
-wire ooo_load_rsp_fire = data_sram_data_ok && ((load_state == LOAD_WAIT) || ooo_load_req_fire);
+wire ooo_integer_start = ooo_start_accept[0] && !ooo_pick_load && !ooo_pick_store;
+wire ooo_load_req_fire = !store_selected && data_sram_req && data_sram_addr_ok && ooo_exe2_load;
+wire ooo_load_rsp_fire = !store_selected && data_sram_data_ok && ((load_state == LOAD_WAIT) || ooo_load_req_fire);
 wire ooo_load_fault_fire = (load_state == LOAD_ADDRESS) && ooo_exe2_load && EXE2_ex && EXE2_allow_in;
 wire ooo_load_complete_valid = (load_state == LOAD_RESULT);
 always @(posedge clk) begin
@@ -286,6 +406,10 @@ always @* begin
     ooo_complete[1].code = load_exception_code;
     ooo_complete[1].info = load_fault_address;
     ooo_complete[2] = '0;
+    ooo_complete[2].rob = store_owner_id.rob;
+    ooo_complete[2].exception = store_failed;
+    ooo_complete[2].code = store_code;
+    ooo_complete[2].info = store_bad_vaddr;
 end
 rename_rob #(.RETIRE_WIDTH(1)) u_rename_rob (
     .clk(clk), .resetn(resetn),
@@ -293,9 +417,11 @@ rename_rob #(.RETIRE_WIDTH(1)) u_rename_rob (
     .iq_free(ooo_iq_free), .lsq_free(ooo_lsq_free),
     .dispatch_take(ooo_dispatch_take), .allocation(ooo_allocation),
     .issue_ready_bits(ooo_phys_ready), .oldest_rob(ooo_head_rob),
+    .memory_head_valid(mem_head_match), .memory_head_rob(ooo_oldest_load_rob),
+    .memory_head_is_store(lsq_is_store[load_head]), .store_retire_ready(store_retire_ready),
     .start_valid({2'b00, ooo_pick_valid && EXE1_allow_in}),
     .start_rob(ooo_start_rob), .start_ready(ooo_start_ready), .start_accept(ooo_start_accept),
-    .complete_valid({1'b0, ooo_load_complete_valid, ooo_complete_valid}), .complete(ooo_complete),
+    .complete_valid({ooo_store_complete_valid, ooo_load_complete_valid, ooo_complete_valid}), .complete(ooo_complete),
     .complete_ready(ooo_complete_ready), .complete_accept(ooo_complete_accept),
     .read_addr(ooo_read_addr), .read_data(ooo_read_data), .read_ready(),
     .commit_count(ooo_commit_count), .commit(ooo_commit),
@@ -1149,8 +1275,13 @@ assign  inst_uncache_wr    = inst_wr;
 //---------------------------------------------
 
 //----------------Dcache 相关信号-----------
+`ifdef SCHOOL_OOO
+assign data_uncache_valid = store_selected ? (fifo_rows[fifo_head].mat == 2'b00) : (data_mat == 2'b00);
+assign data_uncache_wr    = issue_fifo_write;
+`else
 assign  data_uncache_valid = (data_mat == 2'b00);
 assign  data_uncache_wr    = data_wr;
+`endif
 //---------------------------------------------
 
 csr_regfile #(
@@ -1394,6 +1525,8 @@ decode #(
     .ooo_dispatch_take(ooo_dispatch_take), .ooo_allocation(ooo_allocation),
     .ooo_head_rob(ooo_head_rob), .ooo_phys_ready(ooo_phys_ready), .ooo_iq_free(ooo_iq_free),
     .ooo_load_can_start(ooo_load_can_start), .ooo_oldest_load_rob(ooo_oldest_load_rob),
+    .ooo_store_can_start(ooo_store_can_start), .ooo_lsq_tail(load_tail),
+    .ooo_dispatch_store(ooo_dispatch_store), .ooo_pick_store(ooo_pick_store), .ooo_pick_lsq(ooo_pick_lsq),
     .ooo_pick_load(ooo_pick_load), .ooo_recovery_clear(ooo_recovery_accept), .ooo_fault_halted(ooo_fault_halted),
     .ooo_pick_valid(ooo_pick_valid), .ooo_pick_id(ooo_pick_id), .ooo_start_fire(ooo_start_accept[0]),
     .ooo_src0_value(ooo_read_data[0]), .ooo_src1_value(ooo_read_data[1]),
@@ -1565,9 +1698,20 @@ exe2 #(
     .EXE2_ex                 (EXE2_ex                 ),
 `ifdef SCHOOL_OOO
     .ooo_exe2_load(ooo_exe2_load), .ooo_load_fault_code(ooo_load_fault_code),
+    .ooo_exe2_store(ooo_exe2_store), .ooo_store_permitted(ooo_store_permitted),
     .ooo_load_vaddr(ooo_load_vaddr), .ooo_load_mmio_blocked(ooo_load_mmio_blocked),
 `endif
     //handshake
+`ifdef SCHOOL_OOO
+    .data_sram_req           (ooo_agu_req),
+    .data_sram_wr            (),
+    .data_sram_wstrb         (ooo_agu_wstrb),
+    .data_sram_size          (ooo_agu_size),
+    .data_sram_addr          (ooo_agu_addr),
+    .data_sram_wdata         (ooo_agu_wdata),
+    .data_sram_addr_ok       (!store_selected && data_sram_addr_ok),
+    .data_sram_data_ok       (ooo_load_rsp_fire),
+`else
     .data_sram_req           (data_sram_req           ),
     .data_sram_wr            (data_sram_wr            ),
     .data_sram_wstrb         (data_sram_wstrb         ),
@@ -1576,6 +1720,7 @@ exe2 #(
     .data_sram_wdata         (data_sram_wdata         ),
     .data_sram_addr_ok       (data_sram_addr_ok       ),
     .data_sram_data_ok       (data_sram_data_ok       ),
+`endif
     .MEM_allow_in            (MEM_allow_in            ),
     //uncache
     .data_mat                (data_mat                ),

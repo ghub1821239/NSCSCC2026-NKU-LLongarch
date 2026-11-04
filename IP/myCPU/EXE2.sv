@@ -31,7 +31,7 @@ module exe2 #(
     input  wire                    older_ex_for_exe2,
     output wire                    EXE2_ex,
 `ifdef SCHOOL_OOO
-    output wire                    ooo_exe2_load,
+    output wire                    ooo_exe2_load, ooo_exe2_store, ooo_store_permitted,
     output wire [7:0]              ooo_load_fault_code,
     output wire [31:0]             ooo_load_vaddr,
     output wire                    ooo_load_mmio_blocked,
@@ -276,24 +276,30 @@ assign  LLbit_wdata = ll_finish;  // LL置1写完后SC清零
 // All five M01 windows of axi_crossbar_2x3 route to ordinary RAM.
 // An MMIO/unknown address remains held at EXE2 for a future serializing path.
 assign ooo_exe2_load = EXE2_valid && slot_valid_from_exe1[0] && res_from_mem[0];
+assign ooo_exe2_store = EXE2_valid && slot_valid_from_exe1[0] && mem_we[0];
 wire ooo_ram_address = (data_sram_addr[31:24] == 8'h1c) ||
                        (data_sram_addr[31:30] == 2'b01) ||
                        (data_sram_addr[31:30] == 2'b11) ||
                        (data_sram_addr[31:29] == 3'b100) ||
                        (data_sram_addr[31:28] == 4'h0);
 assign ooo_load_mmio_blocked = ooo_exe2_load && !EXE2_slot_ex[0] && !ooo_ram_address;
+assign ooo_store_permitted = ooo_ram_address && !EXE2_slot_ex[0];
 assign ooo_load_vaddr = alu_result_with_rdct[0];
 assign ooo_load_fault_code = ex_ALE[0]            ? {2'b00,`ECODE_ALE}  :
                              ex_tlb_plv1[0]       ? {2'b00,`ECODE_PPI}  :
                              ex_tlb_reload1[0]    ? {2'b00,`ECODE_TLBR} :
-                             ex_tlb_ld_unvalid[0] ? {2'b00,`ECODE_PIL}  : 8'b0;
+                             ex_tlb_ld_unvalid[0] ? {2'b00,`ECODE_PIL}  :
+                             ex_tlb_st_unvalid[0] ? {2'b00,`ECODE_PIS}  :
+                             ex_tlb_page_modify[0]? {2'b00,`ECODE_PME}  : 8'b0;
 `endif
 assign  data_sram_req =
 `ifdef SCHOOL_OOO
-                                     !ooo_load_mmio_blocked &&
+                                     !ooo_exe2_store && !ooo_load_mmio_blocked &&
 `endif
                                      dram_hit_any & (res_from_mem[dram_index] | mem_we[dram_index])
+`ifndef SCHOOL_OOO
                                      & (~req_without_dataok | data_sram_data_ok)
+`endif
                                      & MEM_allow_in & ~(inst_sc_w[dram_index] & ~sc_success)
                                      & ~EXE2_slot_ex[dram_index] & ~(dram_index & EXE2_slot_ex[0])
                                      & ~older_ex_for_exe2 & ~EXE2_need_cancel & EXE2_valid;
@@ -347,7 +353,12 @@ assign  selected_mem_need_wait = dram_hit_any & (res_from_mem[dram_index] | (mem
                                  ~older_ex_for_exe2 &
                                  ~EXE2_need_cancel;
 
+`ifdef SCHOOL_OOO
+// A speculative SW only transfers its calculated payload into its reserved LSQ row.
+wire    mem_handshake = (ooo_exe2_store || !selected_mem_need_wait) ? 1'b1 : (data_sram_req && data_sram_addr_ok);
+`else
 wire    mem_handshake = selected_mem_need_wait ? (data_sram_req & data_sram_addr_ok) : 1'b1;
+`endif
 
 // cacop_valid 已包含相同的 owner 年龄/异常门控。不能使用聚合的 EXE2_ex
 // 旁路整个 bundle，否则年轻 slot 的异常会放过年老的 Store/CACOP。

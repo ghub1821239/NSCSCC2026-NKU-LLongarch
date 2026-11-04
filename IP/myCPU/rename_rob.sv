@@ -6,6 +6,8 @@ module rename_rob #(
 `ifdef SCHOOL_OOO
     output wire [63:0] issue_ready_bits,
     output wire [4:0] oldest_rob,
+    input wire memory_head_valid, memory_head_is_store, store_retire_ready,
+    input wire [4:0] memory_head_rob,
 `endif
     input wire clk, resetn,
     input wire [1:0] dispatch_count,
@@ -141,6 +143,12 @@ module rename_rob #(
             commit[l]='0; ci=(int'(head)+l)%32;
             if(l<RETIRE_WIDTH && l<int'(rob_count) && commit_open) begin
                 if(!entries[ci].valid || !entries[ci].done || entries[ci].exception) commit_open=0;
+`ifdef SCHOOL_OOO
+                // Check the reserved LSQ identity and FIFO credit before any retirement state moves.
+                else if (entries[ci].instruction.needs_lsq &&
+                         (!memory_head_valid || memory_head_rob != ci[4:0] ||
+                          (memory_head_is_store && !store_retire_ready))) commit_open=0;
+`endif
                 else begin
                     commit[l].valid=1; commit[l].rob=ci;
                     commit[l].pc=entries[ci].instruction.pc;

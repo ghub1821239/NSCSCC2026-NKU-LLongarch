@@ -155,7 +155,15 @@ reg    [ 2:0] read_req_size;
 
 // 只要发送请求 & 当前没有req&addrok & 没有读缓存来自 XX RAM
 assign        inst_read_can_req                = inst_read_req & ~inst_rd_req_and_addrok & ~(read_req_is_buffering & ~read_req_buffer_from_dataRAM);
+`ifdef SCHOOL_OOO
+wire school_write_pending;
+// A younger D-cache request must not enter the read address buffer while
+// a posted write is offered, partially transferred, or awaiting its AXI B.
+assign        data_read_can_req = data_rd_req && !school_write_pending &&
+                                  !data_rd_req_and_addrok && !(read_req_is_buffering && read_req_buffer_from_dataRAM);
+`else
 assign        data_read_can_req                = data_read_req & ~data_rd_req_and_addrok & ~(read_req_is_buffering &  read_req_buffer_from_dataRAM);
+`endif
 
 always @(posedge clk) begin
     if (!resetn) begin
@@ -223,6 +231,9 @@ assign  inst_wr_rdy = 1'b1;
 reg       aw_done;//写请求
 reg       w_done;//写数据
 reg       wr_wait_b;//已经完成写请求和写数据,正在等待写返回
+`ifdef SCHOOL_OOO
+assign school_write_pending = data_wr_req || aw_done || w_done || wr_wait_b;
+`endif
 // 【Note】 因为cache 保证了进入refill的时候等到wr_rdy才会更改状态，所以不用reg寄存 
 reg [1:0] dirty_wb_r;
 always @(posedge clk) begin
