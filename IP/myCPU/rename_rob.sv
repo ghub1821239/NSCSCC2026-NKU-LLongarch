@@ -1,9 +1,14 @@
 `timescale 1ns/1ps
 import ooo_contract::*;
 module rename_rob #(
+    `ifdef SCHOOL_OOO
+    parameter integer INTEGRATED_CONTROL = 0,
+`endif
     parameter integer RETIRE_WIDTH = 3
 ) (
 `ifdef SCHOOL_OOO
+    input wire [31:0] branch_retire_block,
+    input wire park_load_completion,
     output wire [63:0] issue_ready_bits,
     output wire [4:0] oldest_rob,
     input wire memory_head_valid, memory_head_is_store, store_retire_ready,
@@ -145,6 +150,7 @@ module rename_rob #(
                 if(!entries[ci].valid || !entries[ci].done || entries[ci].exception) commit_open=0;
 `ifdef SCHOOL_OOO
                 // Check the reserved LSQ identity and FIFO credit before any retirement state moves.
+                else if(entries[ci].instruction.is_branch && INTEGRATED_CONTROL && branch_retire_block[ci]) commit_open=0;
                 else if (entries[ci].instruction.needs_lsq &&
                          (!memory_head_valid || memory_head_rob != ci[4:0] ||
                           (memory_head_is_store && !store_retire_ready))) commit_open=0;
@@ -181,6 +187,9 @@ module rename_rob #(
                 (complete[l].exception || (complete[l].code==0 && complete[l].info==0));
             complete_ready[l]=resetn && (state==NORMAL || state==DRAIN) && complete_match[l] && !complete_duplicate[l];
             write_valid[l]=complete_valid[l] && complete_ready[l] && complete[l].dst_valid &&
+                `ifdef SCHOOL_OOO
+                !(INTEGRATED_CONTROL && l==1 && park_load_completion) &&
+`endif
                 !complete[l].exception && !entries[complete[l].rob].cancelled &&
                 !(recovery_accept && age(complete[l].rob)>=int'(event_keep));
         end
@@ -212,7 +221,11 @@ module rename_rob #(
             // Completions also retire tokens on the recovery-accept edge.
             for(l=0;l<3;l=l+1) if(complete_accept[l]) begin
                 r=int'(complete[l].rob); entries[r].token<=0;
-                if(!entries[r].cancelled && !(recovery_accept && age(complete[l].rob)>=int'(event_keep))) begin
+                if(
+`ifdef SCHOOL_OOO
+                    !(INTEGRATED_CONTROL && l==1 && park_load_completion) &&
+`endif
+                    !entries[r].cancelled && !(recovery_accept && age(complete[l].rob)>=int'(event_keep))) begin
                     entries[r].done<=1; entries[r].exception<=complete[l].exception;
                     entries[r].code<=complete[l].code; entries[r].info<=complete[l].info;
                     if(write_valid[l]) ready_bits[complete[l].pdst]<=1;

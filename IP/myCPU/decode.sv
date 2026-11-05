@@ -1,4 +1,5 @@
 `ifdef SCHOOL_OOO
+`include "csr_def.vh"
 import ooo_contract::*;
 `endif
 module decode #(
@@ -21,6 +22,18 @@ module decode #(
     output wire [2:0]              ooo_pick_lsq,
     input wire [4:0]               ooo_oldest_load_rob,
     input wire                     ooo_recovery_clear, ooo_fault_halted,
+    input recovery_t               ooo_recovery_event,
+    output logic  ooo_disp_is_branch,
+    output logic [2:0] ooo_disp_cmp,
+    output logic [1:0] ooo_disp_kind,
+    output logic [31:0] ooo_disp_target,
+    output logic [31:0] ooo_disp_pred_next,
+    output logic  ooo_disp_pred_taken,
+    output logic  ooo_disp_pred_hit,
+    output logic [7:0] ooo_disp_ghr,
+    output logic  ooo_disp_fault,
+    output logic [7:0] ooo_disp_code,
+    output logic [31:0] ooo_disp_info,
     output logic                   ooo_pick_load,
     output logic [4:0]             ooo_iq_free,
     output logic                   ooo_pick_valid,
@@ -111,6 +124,9 @@ reg [inbus_width-1:0] dispatch_packet[0:1];
 reg [1:0] packet_count;
 wire simple_integer[ISSUE-1:0];
 wire word_load[ISSUE-1:0], word_store[ISSUE-1:0];
+wire school_branch[ISSUE-1:0];
+wire [2:0] school_compare[ISSUE-1:0];
+wire [31:0] school_target[ISSUE-1:0], school_prediction[ISSUE-1:0];
 wire packet_pop = ooo_dispatch_take != 0;
 wire packet_room = packet_count == 0 || (packet_count == 1 && packet_pop);
 wire unsupported_valid;
@@ -432,6 +448,8 @@ generate
         .simple_integer       (simple_integer[gi]),
       .word_load            (word_load[gi]),
       .word_store           (word_store[gi]),
+            .school_branch(school_branch[gi]), .school_compare(school_compare[gi]),
+            .school_target(school_target[gi]), .school_prediction(school_prediction[gi]),
 `endif
       .pc                   (pc[gi]                     ),
       .inst                 (inst[gi]                   ),
@@ -633,7 +651,28 @@ always @(posedge clk) begin
     end
 end
 
-wire dispatch_supported = simple_integer[0] || word_load[0] || word_store[0];
+wire address_fault = ex_ADEF[0] || ex_tlb_preif_unvalid[0] || ex_tlb_plv0[0] || ex_tlb_reload0[0];
+wire dispatch_fault = address_fault || ex_INE[0] || ex_IPE[0] || has_int;
+wire dispatch_supported = simple_integer[0] || word_load[0] || word_store[0] || school_branch[0] || dispatch_fault;
+always @* begin
+    ooo_disp_is_branch = school_branch[0];
+    ooo_disp_cmp = school_compare[0];
+    ooo_disp_kind = br_type[0];
+    ooo_disp_target = school_target[0];
+    ooo_disp_pred_next = school_prediction[0];
+    ooo_disp_pred_taken = pred_taken[0];
+    ooo_disp_pred_hit = btb_query_hit[0];
+    ooo_disp_ghr = ghr_snap[0];
+    ooo_disp_fault = dispatch_fault;
+    ooo_disp_code = has_int ? {2'b0,`ECODE_INT} :
+                            ex_ADEF[0] ? {2'b0,`ECODE_ADE} :
+                            ex_tlb_preif_unvalid[0] ? {2'b0,`ECODE_PIF} :
+                            ex_tlb_plv0[0] ? {2'b0,`ECODE_PPI} :
+                            ex_tlb_reload0[0] ? {2'b0,`ECODE_TLBR} :
+                            ex_INE[0] ? {2'b0,`ECODE_INE} :
+                            ex_IPE[0] ? {2'b0,`ECODE_IPE} : 8'b0;
+    ooo_disp_info = address_fault && !has_int ? pc[0] : 0;
+end
 assign ooo_dispatch_store = word_store[0];
 assign unsupported_valid = packet_count != 0 && !dispatch_supported;
 assign unsupported_pc = pc[0];
@@ -643,10 +682,12 @@ assign ooo_dispatch_count = resetn && !ID_need_cancel &&
 always @* begin
     ooo_dispatch[0] = '0;
     ooo_dispatch[0].pc = pc[0];
-    ooo_dispatch[0].src_use = {ID_need_src2_withST[0], ID_need_alu1_rj[0]};
+    ooo_dispatch[0].is_branch = school_branch[0];
+    ooo_dispatch[0].src_use = dispatch_fault ? 2'b00 :
+        school_branch[0] ? {br_use_rk[0],br_use_rj[0]} : {ID_need_src2_withST[0],ID_need_alu1_rj[0]};
     ooo_dispatch[0].src0 = pre_raddr1_eff[0];
     ooo_dispatch[0].src1 = pre_raddr2_eff[0];
-    ooo_dispatch[0].dst_write = rf_gr_we[0];
+    ooo_dispatch[0].dst_write = rf_gr_we[0] && !dispatch_fault;
     ooo_dispatch[0].dst = rf_dest[0];
     ooo_dispatch[0].needs_lsq = word_load[0] || word_store[0];
     ooo_dispatch[1] = '0;
@@ -698,8 +739,13 @@ always @* begin
     if (ooo_pick_valid) ooo_pick_id = iq_identity[issue_row];
 end
 always @(posedge clk) begin
-    if (!resetn || ooo_recovery_clear) begin
+    if (!resetn) begin
         iq_valid <= 0;
+    end else if (ooo_recovery_clear) begin
+        for (integer q=0; q<16; q=q+1)
+            if (ooo_recovery_event.exception ||
+                rob_age(iq_rob[q],ooo_head_rob) > rob_age(ooo_recovery_event.rob,ooo_head_rob))
+                iq_valid[q] <= 0;
     end else begin
         if (ooo_start_fire) iq_valid[issue_row] <= 1'b0;
         if (packet_pop) begin
@@ -708,7 +754,8 @@ always @(posedge clk) begin
             iq_is_load[free_row] <= word_load[0];
             iq_is_store[free_row] <= word_store[0];
             iq_lsq[free_row] <= ooo_lsq_tail;
-            iq_control[free_row] <= exe_payload[0];
+            // Faults complete through the ordinary token path without enabling legacy WB exceptions.
+            iq_control[free_row] <= dispatch_fault ? {pc[0],{(EXE_PAYLOAD_W-32){1'b0}}} : exe_payload[0];
             iq_register_operands[free_row] <= {ID_need_alu2_rk[0], ID_need_alu1_rj[0]};
         end
     end

@@ -5,6 +5,12 @@ module exe1 #(
     parameter  TLBNUM       = 16,
     parameter  ISSUE        = 2
 )(
+`ifdef SCHOOL_OOO
+  input wire [2:0] ooo_compare,
+  input wire [31:0] ooo_target,
+  output logic                       ooo_branch_taken,
+  output wire [31:0]                 ooo_branch_next,
+`endif
   input  wire                      clk,
   input  wire                      resetn,
   //control signal
@@ -89,6 +95,21 @@ reg    [inbus_width-1:0] bus                   [ISSUE - 1 : 0];
 reg    [inbus_width-1:0] bus_capture_d         [ISSUE - 1 : 0];
 wire   [31:0]            rkd_value             [ISSUE - 1 : 0];
 wire   [31:0]            rj_value              [ISSUE - 1 : 0];
+`ifdef SCHOOL_OOO
+always @* begin
+    case (ooo_compare)
+        3'd1: ooo_branch_taken = rj_value[0] == rkd_value[0];
+        3'd2: ooo_branch_taken = rj_value[0] != rkd_value[0];
+        3'd3: ooo_branch_taken = $signed(rj_value[0]) < $signed(rkd_value[0]);
+        3'd4: ooo_branch_taken = $signed(rj_value[0]) >= $signed(rkd_value[0]);
+        3'd5: ooo_branch_taken = rj_value[0] < rkd_value[0];
+        3'd6: ooo_branch_taken = rj_value[0] >= rkd_value[0];
+        default: ooo_branch_taken = 1'b1;
+    endcase
+end
+assign ooo_branch_next = ooo_branch_taken ? ooo_target : pc[0] + 32'd4;
+`endif
+
 wire   [31:0]            alu_result_with_rdct  [ISSUE - 1 : 0];
 
 //chapter 7 exp 12:new_add

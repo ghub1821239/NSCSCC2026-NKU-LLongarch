@@ -4,6 +4,9 @@ module inst_to_alu_resource #(
 `ifdef SCHOOL_OOO
     output wire                    simple_integer,
     output wire                    word_load, word_store,
+    output wire [2:0]              school_compare,
+    output wire [31:0]             school_target, school_prediction,
+    output wire                    school_branch,
 `endif
     input  wire [31:0]             pc,
     input  wire [31:0]             inst,
@@ -697,6 +700,12 @@ wire school_decode_ok = !ex_INE && !ex_IPE && !ex_ADEF && !ex_tlb_reload0 &&
     !ex_tlb_preif_unvalid && !ex_tlb_plv0 && !has_int;
 assign word_load = school_decode_ok && inst_ld_w;
 assign word_store = school_decode_ok && inst_st_w;
+assign school_branch = school_decode_ok && (is_cond || inst_b);
+assign school_compare = inst_beq ? 3'd1 : inst_bne ? 3'd2 :
+                        inst_blt ? 3'd3 : inst_bge ? 3'd4 :
+                        inst_bltu ? 3'd5 : inst_bgeu ? 3'd6 : 3'd0;
+assign school_target = direct_target;
+assign school_prediction = pred_target;
 assign simple_integer = school_decode_ok &&
     (inst_add_w || inst_sub_w || inst_addi_w || inst_and || inst_or || inst_xor ||
      inst_andi || inst_ori || inst_xori || inst_slli_w || inst_srli_w ||

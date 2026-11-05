@@ -111,7 +111,11 @@ assign WB_allow_in = !WB_valid || (WB_ready_go && (!ooo_complete_valid || ooo_co
 assign  WB_allow_in         = !WB_valid || (WB_ready_go);
 `endif
 
+`ifdef SCHOOL_OOO
+assign valid_in = !ooo_fault_halted && !ooo_head_fault;
+`else
 assign  valid_in            = 1'b1;
+`endif
 assign  preIF1_preIF2_valid = preIF1_valid & preIF1_ready_go;
 assign  preIF2_IF_valid     = preIF2_valid & preIF2_ready_go;
 assign  IF_ID_valid         = IF_valid & IF_ready_go;
@@ -168,6 +172,49 @@ wire [31:0] ooo_load_vaddr;
 wire ooo_recovery_accept;
 recovery_t ooo_recovery_event;
 reg ooo_fault_halted;
+
+    typedef struct packed {
+        logic is_branch;
+        logic [2:0] cmp;
+        logic [1:0] kind;
+        logic [31:0] target, pred_next;
+        logic pred_taken, pred_hit;
+        logic [7:0] ghr;
+        logic fault;
+        logic [7:0] code;
+        logic [31:0] info;
+    } control_t;
+
+control_t ooo_dispatch_ctl, branch_ctl[0:31];
+reg [31:0] ooo_side_live, branch_resolved, branch_pending, branch_outcome;
+reg [31:0] branch_successor[0:31];
+wire ooo_recovery_busy, ooo_recovery_done;
+wire ooo_branch_taken;
+wire [31:0] ooo_branch_next;
+wire [4:0] recovery_age = ooo_recovery_event.rob - ooo_head_rob;
+function automatic logic keep_row(input logic [4:0] rob, head, boundary, input logic head_fault);
+    logic [4:0] distance;
+    begin
+        distance = rob - head;
+        keep_row = !head_fault && distance <= boundary;
+    end
+endfunction
+wire ooo_head_fault = ooo_recovery_accept && ooo_recovery_event.exception;
+wire ooo_false_hit_fire = ooo_dispatch_take != 0 && !ooo_dispatch_ctl.is_branch &&
+                          !ooo_dispatch_ctl.fault && ooo_dispatch_ctl.pred_next != ooo_dispatch[0].pc + 32'd4;
+reg ooo_branch_request_valid;
+reg [4:0] ooo_branch_request_rob;
+always @* begin
+    ooo_branch_request_valid = 0;
+    ooo_branch_request_rob = 0;
+    for (integer age=0; age<32; age=age+1) begin
+        if (!ooo_branch_request_valid && branch_pending[5'(ooo_head_rob + age[4:0])]) begin
+            ooo_branch_request_valid = 1;
+            ooo_branch_request_rob = ooo_head_rob + age[4:0];
+        end
+    end
+end
+wire [31:0] branch_retire_block = branch_pending | ~branch_resolved;
 wire [2:0] ooo_start_ready, ooo_start_accept, ooo_complete_ready, ooo_complete_accept;
 wire [4:0] ooo_start_rob[0:2];
 wire [5:0] ooo_read_addr[0:5];
@@ -180,6 +227,44 @@ wire [ISSUE-1:0] ooo_wb_valid;
 wire [31:0] ooo_wb_data[ISSUE-1:0];
 wire [1:0] ooo_no_forward[ISSUE-1:0];
 wire ooo_complete_valid = tag_wb.valid && ooo_wb_valid[0];
+wire ooo_branch_resolve_fire = tag_exe1.valid && ooo_side_live[tag_exe1.rob] &&
+                               branch_ctl[tag_exe1.rob].is_branch && EXE1_EXE2_valid && EXE2_allow_in;
+wire resolve_kept = !ooo_recovery_accept ||
+                    keep_row(tag_exe1.rob,ooo_head_rob,recovery_age,ooo_recovery_event.exception);
+wire completion_kept = ooo_side_live[tag_wb.rob] && (!ooo_recovery_accept ||
+                       keep_row(tag_wb.rob,ooo_head_rob,recovery_age,ooo_recovery_event.exception));
+always @(posedge clk) begin
+    if (!resetn) begin
+        ooo_side_live <= 0;
+        branch_resolved <= 0;
+        branch_pending <= 0;
+        branch_outcome <= 0;
+    end else begin
+        if (ooo_recovery_accept) begin
+            for (integer row=0; row<32; row=row+1) begin
+                if (!keep_row(row[4:0],ooo_head_rob,recovery_age,ooo_recovery_event.exception)) begin
+                    ooo_side_live[row] <= 0;
+                    branch_pending[row] <= 0;
+                end
+            end
+            branch_pending[ooo_recovery_event.rob] <= 0;
+        end
+        if (ooo_branch_resolve_fire && resolve_kept) begin
+            branch_resolved[tag_exe1.rob] <= 1;
+            branch_outcome[tag_exe1.rob] <= ooo_branch_taken;
+            branch_successor[tag_exe1.rob] <= ooo_branch_next;
+        end
+        if (ooo_complete_accept[0] && completion_kept && branch_ctl[tag_wb.rob].is_branch)
+            branch_pending[tag_wb.rob] <= branch_successor[tag_wb.rob] != branch_ctl[tag_wb.rob].pred_next;
+        if (ooo_commit[0].valid) ooo_side_live[ooo_commit[0].rob] <= 0;
+        if (ooo_dispatch_take != 0) begin
+            branch_ctl[ooo_allocation[0].rob] <= ooo_dispatch_ctl;
+            ooo_side_live[ooo_allocation[0].rob] <= 1;
+            branch_resolved[ooo_allocation[0].rob] <= 0;
+            branch_pending[ooo_allocation[0].rob] <= 0;
+        end
+    end
+end
 
 // Program-order memory reservations persist through retirement. Stores prepare
 // in their own reserved rows; loads issue only at the head after committed writes drain.
@@ -191,7 +276,15 @@ typedef struct packed {
     logic [3:0] wstrb;
     logic [1:0] size, mat;
 } store_payload_t;
-reg [7:0] lsq_is_store, lsq_prepared, lsq_permitted;
+reg [7:0] lsq_is_store, lsq_prepared, lsq_permitted, lsq_load_parked;
+reg [3:0] kept_lsq_count;
+always @* begin
+    kept_lsq_count = 0;
+    for (integer offset=0; offset<8; offset=offset+1)
+        if (offset < ooo_lsq_count && keep_row(load_rob_queue[3'(load_head+offset[2:0])],
+            ooo_head_rob,recovery_age,ooo_recovery_event.exception))
+            kept_lsq_count = kept_lsq_count + 1'b1;
+end
 store_payload_t lsq_store[0:7], fifo_rows[0:3];
 reg [1:0] fifo_head, fifo_tail;
 reg [2:0] fifo_count;
@@ -220,6 +313,8 @@ wire ooo_store_can_start = (store_state == STORE_IDLE);
 wire ooo_store_start = ooo_start_accept[0] && ooo_pick_store;
 wire store_prepare_fire = (store_state == STORE_ADDRESS) && ooo_exe2_store && EXE2_allow_in &&
                           tag_exe2.valid && tag_exe2.rob == store_owner_id.rob;
+wire store_row_kept = ooo_side_live[store_owner_id.rob] && (!ooo_recovery_accept ||
+                      keep_row(store_owner_id.rob,ooo_head_rob,recovery_age,ooo_recovery_event.exception));
 wire ooo_store_complete_valid = (store_state == STORE_RESULT);
 store_payload_t calculated_store;
 always @* begin
@@ -231,22 +326,42 @@ always @* begin
     calculated_store.mat   = data_mat;
 end
 always @(posedge clk) begin
-    if (!resetn || ooo_recovery_accept) begin
+    if (!resetn) begin
+        lsq_load_parked <= 0;
         load_head <= 0;
         load_tail <= 0;
         ooo_lsq_count <= 0;
         lsq_is_store <= 0;
         lsq_prepared <= 0;
         lsq_permitted <= 0;
+    end else if (ooo_recovery_accept) begin
+        load_tail <= load_head + kept_lsq_count[2:0];
+        ooo_lsq_count <= kept_lsq_count;
+        for (integer row=0; row<8; row=row+1) begin
+            if (!keep_row(load_rob_queue[row],ooo_head_rob,recovery_age,ooo_recovery_event.exception)) begin
+                lsq_is_store[row] <= 0;
+                lsq_prepared[row] <= 0;
+                lsq_permitted[row] <= 0;
+                lsq_load_parked[row] <= 0;
+            end
+        end
+        if (store_prepare_fire && store_row_kept) begin
+            lsq_store[store_owner_lsq] <= calculated_store;
+            lsq_prepared[store_owner_lsq] <= 1;
+            lsq_permitted[store_owner_lsq] <= ooo_store_permitted;
+        end
+        if (ooo_load_park_fire && load_row_kept) lsq_load_parked[load_head] <= 1;
     end else begin
+        if (ooo_load_park_fire && load_row_kept) lsq_load_parked[load_head] <= 1;
         if (load_allocate) begin
+            lsq_load_parked[load_tail] <= 0;
             lsq_is_store[load_tail] <= ooo_dispatch_store;
             lsq_prepared[load_tail] <= 0;
             lsq_permitted[load_tail] <= 0;
             load_rob_queue[load_tail] <= ooo_allocation[0].rob;
             load_tail <= load_tail + 1'b1;
         end
-        if (store_prepare_fire) begin
+        if (store_prepare_fire && store_row_kept) begin
             lsq_store[store_owner_lsq] <= calculated_store;
             lsq_prepared[store_owner_lsq] <= 1;
             lsq_permitted[store_owner_lsq] <= ooo_store_permitted;
@@ -331,10 +446,21 @@ load_state_t load_state;
 allocation_t load_owner_id;
 reg [31:0] load_value, load_fault_address;
 reg [7:0] load_exception_code;
-reg load_failed;
-wire ooo_load_can_start = (load_state == LOAD_IDLE) && (ooo_lsq_count != 0) && !lsq_is_store[load_head] && !store_selected;
+reg load_failed, load_park_result, load_offer_held;
+wire load_row_kept = ooo_side_live[load_owner_id.rob] && (!ooo_recovery_accept ||
+                     keep_row(load_owner_id.rob,ooo_head_rob,recovery_age,ooo_recovery_event.exception));
+wire suppress_unoffered_load = load_state == LOAD_ADDRESS && !load_row_kept && !load_offer_held;
+wire ooo_load_cancel_fire = suppress_unoffered_load && ooo_exe2_load && EXE2_allow_in;
+wire ooo_load_park_fire = load_state == LOAD_ADDRESS && ooo_load_mmio_blocked &&
+                          !suppress_unoffered_load && EXE2_allow_in;
+always @(posedge clk) begin
+    if (!resetn || load_state != LOAD_ADDRESS || ooo_load_req_fire) load_offer_held <= 0;
+    else if (!store_selected && data_sram_req) load_offer_held <= 1;
+end
+wire ooo_load_can_start = (load_state == LOAD_IDLE) && (ooo_lsq_count != 0) && !lsq_is_store[load_head] && !lsq_load_parked[load_head] && !store_selected;
 wire ooo_load_start = ooo_start_accept[0] && ooo_pick_load;
-wire ooo_integer_start = ooo_start_accept[0] && !ooo_pick_load && !ooo_pick_store;
+wire ooo_integer_start = ooo_start_accept[0] && !ooo_pick_load && !ooo_pick_store &&
+                         !branch_ctl[ooo_pick_id.rob].is_branch && !branch_ctl[ooo_pick_id.rob].fault;
 wire ooo_load_req_fire = !store_selected && data_sram_req && data_sram_addr_ok && ooo_exe2_load;
 wire ooo_load_rsp_fire = !store_selected && data_sram_data_ok && ((load_state == LOAD_WAIT) || ooo_load_req_fire);
 wire ooo_load_fault_fire = (load_state == LOAD_ADDRESS) && ooo_exe2_load && EXE2_ex && EXE2_allow_in;
@@ -343,6 +469,7 @@ always @(posedge clk) begin
     if (!resetn) begin
         load_state <= LOAD_IDLE;
         load_owner_id <= '0;
+        load_park_result <= 0;
         load_failed <= 0;
         load_exception_code <= 0;
         load_fault_address <= 0;
@@ -351,16 +478,21 @@ always @(posedge clk) begin
     end else begin
         // The software trap vector is a later milestone. Keep the recovered
         // machine stopped at its precise fault boundary until a cold reset.
-        if (ooo_recovery_accept) ooo_fault_halted <= 1;
+        if (ooo_head_fault) ooo_fault_halted <= 1;
         case (load_state)
             LOAD_IDLE: if (ooo_load_start) begin
                 load_owner_id <= ooo_pick_id;
+                load_park_result <= 0;
                 load_failed <= 0;
                 load_exception_code <= 0;
                 load_fault_address <= 0;
                 load_state <= LOAD_ADDRESS;
             end
-            LOAD_ADDRESS: if (ooo_load_fault_fire) begin
+            LOAD_ADDRESS: if (ooo_load_park_fire || ooo_load_cancel_fire) begin
+                load_park_result <= 1;
+                load_value <= 0;
+                load_state <= LOAD_RESULT;
+            end else if (ooo_load_fault_fire) begin
                 load_failed <= 1;
                 load_exception_code <= ooo_load_fault_code;
                 load_fault_address <= ooo_load_vaddr;
@@ -397,6 +529,11 @@ always @* begin
     ooo_complete[0].dst_valid = tag_wb.dst_valid;
     ooo_complete[0].pdst = tag_wb.pnew;
     ooo_complete[0].value = tag_wb.dst_valid ? ooo_wb_data[0] : 0;
+    if (tag_wb.valid && branch_ctl[tag_wb.rob].fault) begin
+        ooo_complete[0].exception = 1;
+        ooo_complete[0].code = branch_ctl[tag_wb.rob].code;
+        ooo_complete[0].info = branch_ctl[tag_wb.rob].info;
+    end
     ooo_complete[1] = '0;
     ooo_complete[1].rob = load_owner_id.rob;
     ooo_complete[1].dst_valid = load_owner_id.dst_valid;
@@ -411,11 +548,12 @@ always @* begin
     ooo_complete[2].code = store_code;
     ooo_complete[2].info = store_bad_vaddr;
 end
-rename_rob #(.RETIRE_WIDTH(1)) u_rename_rob (
+rename_rob #(.RETIRE_WIDTH(1),.INTEGRATED_CONTROL(1)) u_rename_rob (
     .clk(clk), .resetn(resetn),
     .dispatch_count(ooo_dispatch_count), .dispatch(ooo_dispatch),
     .iq_free(ooo_iq_free), .lsq_free(ooo_lsq_free),
     .dispatch_take(ooo_dispatch_take), .allocation(ooo_allocation),
+    .branch_retire_block(branch_retire_block), .park_load_completion(load_park_result),
     .issue_ready_bits(ooo_phys_ready), .oldest_rob(ooo_head_rob),
     .memory_head_valid(mem_head_match), .memory_head_rob(ooo_oldest_load_rob),
     .memory_head_is_store(lsq_is_store[load_head]), .store_retire_ready(store_retire_ready),
@@ -425,8 +563,8 @@ rename_rob #(.RETIRE_WIDTH(1)) u_rename_rob (
     .complete_ready(ooo_complete_ready), .complete_accept(ooo_complete_accept),
     .read_addr(ooo_read_addr), .read_data(ooo_read_data), .read_ready(),
     .commit_count(ooo_commit_count), .commit(ooo_commit),
-    .branch_valid(1'b0), .branch_rob(5'd0), .branch_ready(), .recovery_accept(ooo_recovery_accept),
-    .recovery_event(ooo_recovery_event), .recovery_busy(), .recovery_done(), .recovery_info(),
+    .branch_valid(ooo_branch_request_valid), .branch_rob(ooo_branch_request_rob), .branch_ready(), .recovery_accept(ooo_recovery_accept),
+    .recovery_event(ooo_recovery_event), .recovery_busy(ooo_recovery_busy), .recovery_done(ooo_recovery_done), .recovery_info(),
     .rob_count(), .token_count(), .checkpoint_count(), .free_count()
 );
 
@@ -453,9 +591,10 @@ generate for (port=0;port<ISSUE;port=port+1) begin: school_retirement_ports
     assign rf_we[port] = port == 0 && retire_write;
     assign rf_waddr[port] = port == 0 && retire_write ? ooo_commit[0].dst : 0;
     assign rf_wdata[port] = port == 0 ? retire_data : 0;
-    assign debug_commit_valid[port] = port == 0 && retire_fire;
-    assign debug_commit_exception[port] = 0;
-    assign debug_commit_pc[port*32+:32] = port == 0 && retire_fire ? ooo_commit[0].pc : 0;
+    assign debug_commit_valid[port] = port == 0 && (retire_fire || ooo_head_fault);
+    assign debug_commit_exception[port] = port == 0 && ooo_head_fault;
+    assign debug_commit_pc[port*32+:32] = port == 0 && ooo_head_fault ? ooo_recovery_event.pc :
+                                         port == 0 && retire_fire ? ooo_commit[0].pc : 0;
     assign debug_commit_rf_wen[port*4+:4] = {4{rf_we[port]}};
     assign debug_commit_rf_wnum[port*5+:5] = rf_waddr[port];
     assign debug_commit_rf_wdata[port*32+:32] = rf_wdata[port];
@@ -1097,6 +1236,20 @@ btb u_btb(
 
 wire        query_taken     [ISSUE-1:0];
 wire        update_taken;
+`ifdef SCHOOL_OOO
+wire [4:0] training_rob = ooo_commit[0].rob;
+wire train_control = ooo_commit[0].valid && branch_ctl[training_rob].is_branch;
+assign update_valid = train_control && ((branch_outcome[training_rob] != branch_ctl[training_rob].pred_taken) ||
+                       (branch_outcome[training_rob] && branch_successor[training_rob] != branch_ctl[training_rob].pred_next));
+assign update_pc = ooo_commit[0].pc;
+assign update_target = branch_ctl[training_rob].target;
+assign update_type = branch_ctl[training_rob].kind;
+assign update_taken = branch_outcome[training_rob];
+assign bht_update_valid = train_control && branch_ctl[training_rob].kind == 0;
+assign bht_update_pc = ooo_commit[0].pc;
+assign bht_update_taken = branch_outcome[training_rob];
+assign bht_update_ghr = branch_ctl[training_rob].ghr;
+`endif
 wire        bht_update_valid;
 wire [31:0] bht_update_pc;
 wire        bht_update_taken;
@@ -1168,10 +1321,16 @@ always @(posedge clk) begin
         br_afterpred_target_r <= 32'b0;
     end
     else begin
+        `ifdef SCHOOL_OOO
+        br_afterpred_taken_r <= (ooo_recovery_accept && !ooo_recovery_event.exception) || ooo_false_hit_fire;
+        br_afterpred_target_r <= ooo_recovery_accept ? branch_successor[ooo_recovery_event.rob] :
+                                 ooo_dispatch[0].pc + 32'd4;
+`else
         br_afterpred_taken_r  <= (flush || cacop_need_cancel) ? 1'b0
                                  : br_afterpred_taken;
 
         br_afterpred_target_r <= br_afterpred_target;
+`endif
     end
 end
 
@@ -1191,7 +1350,11 @@ wire          EXE2_need_cancel;
 wire          MEM_need_cancel;
 wire          WB_need_cancel;
 
-assign        preIF_IF_ID_need_cancel = flush | need_br_cancel    | cacop_need_cancel | ibar_cancel;
+assign        preIF_IF_ID_need_cancel =
+`ifdef SCHOOL_OOO
+                                        ooo_head_fault |
+`endif
+                                        flush | need_br_cancel    | cacop_need_cancel | ibar_cancel;
 assign        EXE1_need_cancel        = flush | ibar_cancel       | cacop_need_cancel;
 // cacop_need_cancel当出现了要清除 icache 的时候说明从 preIF1->EXE1 拿到的指令都是不可信的，需要重取
 // 和 ibar 这种纯血 cancel 不同，他不应该取消 exe2
@@ -1234,8 +1397,13 @@ wire   [31:0] wb_pc;
 wire   [31:0] wb_vaddr;
 wire   [5:0]  wb_ecode;
 wire   [8:0]  wb_esubcode;
+`ifdef SCHOOL_OOO
+assign debug_commit_ecode = ooo_head_fault ? ooo_recovery_event.code[5:0] : 0;
+assign debug_commit_esubcode = 0;
+`else
 assign        debug_commit_ecode    = wb_ecode;
 assign        debug_commit_esubcode = wb_esubcode;
+`endif
 wire          has_int;
 wire          csr_tcfg_init0;
 wire          csr_CRMD_DA;
@@ -1527,6 +1695,17 @@ decode #(
     .ooo_load_can_start(ooo_load_can_start), .ooo_oldest_load_rob(ooo_oldest_load_rob),
     .ooo_store_can_start(ooo_store_can_start), .ooo_lsq_tail(load_tail),
     .ooo_dispatch_store(ooo_dispatch_store), .ooo_pick_store(ooo_pick_store), .ooo_pick_lsq(ooo_pick_lsq),
+    .ooo_disp_is_branch(ooo_dispatch_ctl.is_branch),
+    .ooo_disp_cmp(ooo_dispatch_ctl.cmp),
+    .ooo_disp_kind(ooo_dispatch_ctl.kind),
+    .ooo_disp_target(ooo_dispatch_ctl.target),
+    .ooo_disp_pred_next(ooo_dispatch_ctl.pred_next),
+    .ooo_disp_pred_taken(ooo_dispatch_ctl.pred_taken),
+    .ooo_disp_pred_hit(ooo_dispatch_ctl.pred_hit),
+    .ooo_disp_ghr(ooo_dispatch_ctl.ghr),
+    .ooo_disp_fault(ooo_dispatch_ctl.fault),
+    .ooo_disp_code(ooo_dispatch_ctl.code),
+    .ooo_disp_info(ooo_dispatch_ctl.info), .ooo_recovery_event(ooo_recovery_event),
     .ooo_pick_load(ooo_pick_load), .ooo_recovery_clear(ooo_recovery_accept), .ooo_fault_halted(ooo_fault_halted),
     .ooo_pick_valid(ooo_pick_valid), .ooo_pick_id(ooo_pick_id), .ooo_start_fire(ooo_start_accept[0]),
     .ooo_src0_value(ooo_read_data[0]), .ooo_src1_value(ooo_read_data[1]),
@@ -1572,6 +1751,18 @@ decode #(
     .has_int             (has_int                 ),
     //branch prediction
     // update port: Decode writes back real result
+`ifdef SCHOOL_OOO
+    .update_valid        (),
+    .bht_update_valid    (),
+    .bht_update_pc       (),
+    .bht_update_taken    (),
+    .update_pc           (),
+    .update_target       (),//real target
+    .update_type         (),
+    .update_taken        (),//real taken
+
+    .bht_update_ghr (),
+`else
     .update_valid        (update_valid            ),
     .bht_update_valid    (bht_update_valid        ),
     .bht_update_pc       (bht_update_pc           ),
@@ -1582,6 +1773,7 @@ decode #(
     .update_taken        (update_taken            ),//real taken
 
     .bht_update_ghr (bht_update_ghr),
+`endif
     // backend real call update
     .push_valid          (push_valid              ),
     .push_target         (push_target             ),
@@ -1598,6 +1790,9 @@ exe1 #(
     .outbus_width       (EXE1_EXE2_bus_width ),
     .ISSUE              (ISSUE               )
 )u_exe1(
+`ifdef SCHOOL_OOO
+    .ooo_compare(branch_ctl[tag_exe1.rob].cmp), .ooo_target(branch_ctl[tag_exe1.rob].target), .ooo_branch_taken(ooo_branch_taken), .ooo_branch_next(ooo_branch_next),
+`endif
     .clk                (clk                 ),
     .resetn             (resetn              ),
     //control signal
@@ -1697,7 +1892,7 @@ exe2 #(
     .older_ex_for_exe2       (older_ex_for_exe2       ),
     .EXE2_ex                 (EXE2_ex                 ),
 `ifdef SCHOOL_OOO
-    .ooo_exe2_load(ooo_exe2_load), .ooo_load_fault_code(ooo_load_fault_code),
+    .suppress_unoffered_load(suppress_unoffered_load), .ooo_exe2_load(ooo_exe2_load), .ooo_load_fault_code(ooo_load_fault_code),
     .ooo_exe2_store(ooo_exe2_store), .ooo_store_permitted(ooo_store_permitted),
     .ooo_load_vaddr(ooo_load_vaddr), .ooo_load_mmio_blocked(ooo_load_mmio_blocked),
 `endif

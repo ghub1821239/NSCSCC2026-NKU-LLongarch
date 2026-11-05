@@ -34,6 +34,7 @@ module exe2 #(
     output wire                    ooo_exe2_load, ooo_exe2_store, ooo_store_permitted,
     output wire [7:0]              ooo_load_fault_code,
     output wire [31:0]             ooo_load_vaddr,
+    input wire                     suppress_unoffered_load,
     output wire                    ooo_load_mmio_blocked,
 `endif
     //handshake                        exe2
@@ -294,7 +295,7 @@ assign ooo_load_fault_code = ex_ALE[0]            ? {2'b00,`ECODE_ALE}  :
 `endif
 assign  data_sram_req =
 `ifdef SCHOOL_OOO
-                                     !ooo_exe2_store && !ooo_load_mmio_blocked &&
+                                     !ooo_exe2_store && !ooo_load_mmio_blocked && !(ooo_exe2_load && suppress_unoffered_load) &&
 `endif
                                      dram_hit_any & (res_from_mem[dram_index] | mem_we[dram_index])
 `ifndef SCHOOL_OOO
@@ -355,7 +356,7 @@ assign  selected_mem_need_wait = dram_hit_any & (res_from_mem[dram_index] | (mem
 
 `ifdef SCHOOL_OOO
 // A speculative SW only transfers its calculated payload into its reserved LSQ row.
-wire    mem_handshake = (ooo_exe2_store || !selected_mem_need_wait) ? 1'b1 : (data_sram_req && data_sram_addr_ok);
+wire    mem_handshake = (ooo_exe2_store || ooo_load_mmio_blocked || (ooo_exe2_load && suppress_unoffered_load) || !selected_mem_need_wait) ? 1'b1 : (data_sram_req && data_sram_addr_ok);
 `else
 wire    mem_handshake = selected_mem_need_wait ? (data_sram_req & data_sram_addr_ok) : 1'b1;
 `endif
