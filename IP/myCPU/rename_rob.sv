@@ -57,6 +57,27 @@ module rename_rob #(
     typedef enum logic [2:0] {NORMAL,DRAIN,INIT,MAP,ROWS,CLEAN,FINISH} state_t;
     state_t state;
     logic [4:0] scan;
+`ifdef SCHOOL_OOO
+    localparam integer RECOVERY_SCAN_ROWS = INTEGRATED_CONTROL ? 4 : 1;
+    wire [4:0] recovery_row[0:3];
+    wire [63:0] recovery_used_mask;
+    generate if (RECOVERY_SCAN_ROWS == 4) begin: four_row_recovery
+        wire [63:0] used_by_row[0:3];
+        for (genvar lane=0; lane<4; lane=lane+1) begin: bank
+            // Each bank selects one of eight rows. The low bits are constant.
+            localparam logic [1:0] BANK_NUMBER = lane;
+            assign recovery_row[lane] = {scan[4:2], BANK_NUMBER};
+            wire [4:0] row_id = recovery_row[lane];
+            wire live_dst = entries[row_id].valid && !entries[row_id].cancelled &&
+                            entries[row_id].identity.dst_valid;
+            wire [5:0] phys = state == MAP ? rrat[row_id] : entries[row_id].identity.pnew;
+            assign used_by_row[lane] = (state == MAP || live_dst) ? (64'd1 << phys) : 64'd0;
+        end
+        // Take the union before updating the free set, including repeated destinations.
+        assign recovery_used_mask = (used_by_row[0] | used_by_row[1]) |
+                                    (used_by_row[2] | used_by_row[3]);
+    end endgenerate
+`endif
     logic [5:0] keep_count;
     recovery_t saved_recovery;
     assign recovery_info=saved_recovery;
@@ -271,15 +292,41 @@ module rename_rob #(
                 DRAIN: if(token_count==0) state<=INIT;
                 INIT: begin free_bits<=64'hffff_ffff_ffff_fffe; scan<=0; state<=MAP; end
                 MAP: begin
-                    free_bits[rrat[scan]]<=0;
-                    if(scan==31) begin scan<=0; state<=ROWS; end else scan<=scan+1;
+`ifdef SCHOOL_OOO
+                    if (RECOVERY_SCAN_ROWS == 4) begin
+                        free_bits <= free_bits & ~recovery_used_mask;
+                        if (scan == 28) begin scan <= 0; state <= ROWS; end
+                        else scan <= scan + 5'd4;
+                    end else begin
+`endif
+                        free_bits[rrat[scan]]<=0;
+                        if(scan==31) begin scan<=0; state<=ROWS; end else scan<=scan+1;
+`ifdef SCHOOL_OOO
+                    end
+`endif
                 end
                 ROWS: begin
-                    if(entries[scan].valid && !entries[scan].cancelled) begin
-                        if(entries[scan].identity.dst_valid) free_bits[entries[scan].identity.pnew]<=0;
-                        if(scan==saved_recovery.rob) entries[scan].identity.checkpoint_valid<=0;
-                    end else entries[scan]<='0;
-                    if(scan==31) state<=CLEAN; else scan<=scan+1;
+`ifdef SCHOOL_OOO
+                    if (RECOVERY_SCAN_ROWS == 4) begin
+                        free_bits <= free_bits & ~recovery_used_mask;
+                        for (integer lane=0; lane<4; lane=lane+1) begin
+                            if (entries[recovery_row[lane]].valid && !entries[recovery_row[lane]].cancelled) begin
+                                if (recovery_row[lane] == saved_recovery.rob)
+                                    entries[recovery_row[lane]].identity.checkpoint_valid <= 0;
+                            end else entries[recovery_row[lane]] <= '0;
+                        end
+                        if (scan == 28) state <= CLEAN;
+                        else scan <= scan + 5'd4;
+                    end else begin
+`endif
+                        if(entries[scan].valid && !entries[scan].cancelled) begin
+                            if(entries[scan].identity.dst_valid) free_bits[entries[scan].identity.pnew]<=0;
+                            if(scan==saved_recovery.rob) entries[scan].identity.checkpoint_valid<=0;
+                        end else entries[scan]<='0;
+                        if(scan==31) state<=CLEAN; else scan<=scan+1;
+`ifdef SCHOOL_OOO
+                    end
+`endif
                 end
                 CLEAN: begin
                     ready_bits<=(ready_bits & ~free_bits) | 64'd1;
