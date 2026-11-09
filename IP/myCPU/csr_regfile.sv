@@ -1,7 +1,8 @@
 `include "csr_def.vh"
 module csr_regfile#(
     parameter  TLBNUM = 16,
-    parameter  ISSUE  = 2
+    parameter  ISSUE  = 2,
+    parameter bit SCHOOL_RAM_PROFILE = 0
 )(
     input  wire                      clk,
     input  wire                      resetn,
@@ -197,8 +198,8 @@ always @(posedge clk)begin
     if(!resetn)begin
         CRMD[`CSR_CRMD_DA]   <= 1'b1;
         CRMD[`CSR_CRMD_PG]   <= 1'b0;
-        CRMD[`CSR_CRMD_DATF] <= 2'b0;
-        CRMD[`CSR_CRMD_DATM] <= 2'b0;
+        CRMD[`CSR_CRMD_DATF] <= SCHOOL_RAM_PROFILE ? 2'b01 : 2'b00;
+        CRMD[`CSR_CRMD_DATM] <= SCHOOL_RAM_PROFILE ? 2'b01 : 2'b00;
     end
     else begin
         if (ex_tlb_reload) begin

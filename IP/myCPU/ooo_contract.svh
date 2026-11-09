@@ -3,6 +3,17 @@
 `timescale 1ns/1ps
 package ooo_contract;
     typedef struct packed {
+        logic is_branch;
+        logic [2:0] cmp;
+        logic [1:0] kind;
+        logic [31:0] target, pred_next;
+        logic pred_taken, pred_hit;
+        logic [7:0] ghr;
+        logic fault;
+        logic [7:0] code;
+        logic [31:0] info;
+    } school_control_t;
+    typedef struct packed {
         logic [31:0] pc;
         logic [1:0] src_use;
         logic [4:0] src0, src1;

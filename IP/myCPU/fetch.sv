@@ -6,6 +6,11 @@ module fetch #(
 (
     input  wire                    clk,
     input  wire                    resetn,
+`ifdef SCHOOL_WIDE
+    input  wire [2:0]              preIF2_wide_count,
+    output wire [outbus_width-1:0] ooo_if_packet [0:3],
+    output wire [2:0]              ooo_if_count,
+`endif
     //control signal
     input  wire                    IF_allow_in,
     output reg                     IF_valid,
@@ -85,6 +90,15 @@ wire                      query_taken         [ISSUE - 1 : 0];//预测是否跳�
 wire [7:0] ghr_snap [ISSUE-1:0];
         
 reg     [inbus_width-1:0] bus                 [ISSUE - 1 : 0];
+`ifdef SCHOOL_WIDE
+reg [2:0] wide_word_count;
+always @(posedge clk) begin
+    if (!resetn || IF_need_cancel) wide_word_count <= 0;
+    else if (preIF2_IF_valid && IF_allow_in)
+        wide_word_count <= preIF2_wide_count;
+end
+assign ooo_if_count = IF_valid && !IF_need_cancel ? wide_word_count : 3'd0;
+`endif
 // 将原来共同驱动两路 IF bus 的高扇出 CE 拆成多个本地副本。
 // 每个 LUT2 实现相同的 valid & allow_in，仅服务约 1/4 路 bus FF。
 localparam integer IF_BUS_CE_GROUPS = 4;
@@ -270,5 +284,47 @@ generate
                                           } : {outbus_width{1'b0}};
     end
 endgenerate
+
+`ifdef SCHOOL_WIDE
+// Slots 0/1 keep their real predictor snapshots, including noncontiguous taken
+// successors. Slots 2/3 exist only in an authorized sequential line expansion.
+// They have no BTB/RAS lookup, so advertise sequential prediction explicitly.
+assign ooo_if_packet[0] = IF_ID_bus[0];
+assign ooo_if_packet[1] = IF_ID_bus[1];
+generate
+    for (genvar extra=2; extra<4; extra=extra+1) begin: wide_extra_word
+        wire word_valid = wide_word_count > extra && slot_valid[0] && !slot0_has_ex;
+        wire [31:0] word_pc = pc[0] + 32'(extra*4);
+        wire [31:0] instruction = word_valid ? inst_line_use[word_pc[3:2]*32 +: 32] : 32'd0;
+        wire [5:0] op = instruction[31:26];
+        wire [5:0] fn = instruction[5:0];
+        wire shift_form = op == 0 && instruction[25:21] == 0 && (fn == 0 || fn == 2);
+        wire pair_form = (op == 0 && instruction[10:6] == 0 &&
+                          (fn == 6'h21 || fn == 6'h23 || fn == 6'h24 ||
+                           fn == 6'h25 || fn == 6'h26 || fn == 6'h2a)) ||
+                         op == 6'h04 || op == 6'h05 || op == 6'h2b;
+        wire rs_form = pair_form || op == 6'h09 || op == 6'h0c || op == 6'h0d ||
+                       op == 6'h0e || op == 6'h23;
+        wire [4:0] src0 = shift_form ? instruction[20:16] : rs_form ? instruction[25:21] : 5'd0;
+        wire [4:0] src1 = pair_form ? instruction[20:16] : 5'd0;
+        assign ooo_if_packet[extra] = word_valid ?
+            {1'b1, word_pc, instruction, src0, src1,
+             4'b0000, 1'b0, 32'd0, 1'b0, 32'd0, 2'b00, 1'b0, ghr_snap[0]} :
+            {outbus_width{1'b0}};
+    end
+endgenerate
+// synthesis translate_off
+always @(posedge clk) if (resetn && deliver_now) begin
+    assert(wide_word_count <= 4 && (wide_word_count != 0 || !slot_valid[0]))
+        else $fatal(1,"WIDE_FETCH_COUNT");
+    if (wide_word_count > 2) begin
+        assert(slot_valid[0] && slot_valid[1] && !slot0_has_ex &&
+               pc[1] == pc[0] + 4 &&
+               (wide_word_count == 3'd4 - {1'b0, pc[0][3:2]}))
+            else $fatal(1,"WIDE_FETCH_LINE_OWNERSHIP");
+    end
+end
+// synthesis translate_on
+`endif
 
 endmodule

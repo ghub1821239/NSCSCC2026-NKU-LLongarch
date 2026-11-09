@@ -2,11 +2,16 @@ module pre_IF2 #(
     parameter  slot0_inbus_width = 144,
     parameter  inbus_width       = 142,
     parameter  outbus_width      = 32,
-    parameter  ISSUE             = 2
+    parameter  ISSUE             = 2,
+    parameter bit SCHOOL_RAM_PROFILE = 0
 )
 (
     input  wire                         clk,
     input  wire                         resetn,
+`ifdef SCHOOL_WIDE
+    input  wire [2:0]                   preIF1_wide_count,
+    output reg  [2:0]                   preIF2_wide_count,
+`endif
     //control signal
     input  wire                         preIF1_preIF2_valid,
     input  wire                         preIF2_allow_in,
@@ -66,6 +71,13 @@ wire                           inst_req_accept      = inst_sram_req && inst_sram
         
 reg    [slot0_inbus_width-1:0] bus_slot0;
 reg    [inbus_width-1:0]       bus                 [ISSUE-1:1];
+`ifdef SCHOOL_WIDE
+always @(posedge clk) begin
+    if (!resetn || preIF2_need_cancel) preIF2_wide_count <= 0;
+    else if (preIF1_preIF2_valid && preIF2_allow_in)
+        preIF2_wide_count <= preIF1_wide_count;
+end
+`endif
 
 // 将原来共同驱动整个 preIF2 bus 的高扇出 CE 拆成多个本地副本。
 // 每个 LUT2 实现完全相同的 valid & allow_in，仅服务约 1/4 的 bus FF。
@@ -169,7 +181,9 @@ assign  inst_resp_discard = discard_resp_pending |
 //------------------------{instRAM handshake}begin-------------------------//
 assign  inst_sram_wstrb              = 4'b0;
 assign  inst_sram_wr                 = |inst_sram_wstrb;
-assign  inst_sram_addr_without_cacop = (csr_CRMD_DA == 1 & csr_CRMD_PG == 0)                  ? pc[0]                      :
+// The school packet carries the same resolved PA that passed the per-word lookup.
+assign  inst_sram_addr_without_cacop = SCHOOL_RAM_PROFILE ? tlb_paddr[0] :
+                                       (csr_CRMD_DA == 1 & csr_CRMD_PG == 0)                  ? pc[0]                      :
                                        (csr_CRMD_DA == 0 & csr_CRMD_PG == 1) & dmw_found0[0]  ? {dmw_pseg0[0],pc[0][28:0]} :
                                        (csr_CRMD_DA == 0 & csr_CRMD_PG == 1) & ~dmw_found0[0] ? tlb_paddr[0]               :
                                                                                                 32'b0;

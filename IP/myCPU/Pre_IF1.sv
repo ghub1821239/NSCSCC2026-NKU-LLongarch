@@ -3,11 +3,16 @@ module pre_IF1 #(
     parameter  outbus_width       = 142,
     parameter  TLBNUM             = 16,
     parameter  ISSUE              = 2,
-    parameter  ICACHE_OFFSET_W    = 4
+    parameter  ICACHE_OFFSET_W    = 4,
+    parameter bit SCHOOL_RAM_PROFILE = 0
 )
 (
     input  wire                          clk,
     input  wire                          resetn,
+`ifdef SCHOOL_WIDE
+    // Total valid words owned by this packet, captured with the original buses.
+    output wire [2:0]                    preIF1_wide_count,
+`endif
     //control signal
     input  wire                          valid_in,
     input  wire                          preIF1_allow_in,
@@ -67,7 +72,14 @@ localparam  TYPE_RET  = 2'b11;//2'b11  RET    jirl 且 rd==0
 reg    [31:0]          pc;
 wire   [31:0]          slot_pc   [ISSUE - 1 : 0];
 wire   [ISSUE - 1 : 0] slot_valid;
-wire   [31:0]          seq_PC     = slot_valid == 2'b11 ? pc + 8 :
+wire [31:0] fetch_paddr[ISSUE-1:0];
+wire [ISSUE-1:0] platform_fetch_fault;
+wire pair_permitted;
+wire   [31:0]          seq_PC     =
+`ifdef SCHOOL_WIDE
+                                    wide_line_expand ? {pc[31:4] + 28'd1, 4'b0000} :
+`endif
+                                    slot_valid == 2'b11 ? pc + 8 :
                                     slot_valid == 2'b01 ? pc + 4 :
                                                           pc;
 wire   [31:0]          next_PC;
@@ -82,7 +94,7 @@ endgenerate
 assign  slot_pc[0]     = pc;
 assign  slot_pc[1]     = pred_redirect0 ? pred_target0 : pc + 4;
 assign  slot_valid     = !preIF1_valid | preIF1_need_cancel              ? {ISSUE{1'b0}}          :
-                         preIF1_ex     | ~same_cacheline | uncache_fetch ? {1'b0,{ISSUE-1{1'b1}}} :
+                         preIF1_ex     | ~same_cacheline | uncache_fetch | ~pair_permitted ? {1'b0,{ISSUE-1{1'b1}}} :
                                                                            {ISSUE{1'b1}};
 wire    same_cacheline = (slot_pc[0][31:ICACHE_OFFSET_W] == slot_pc[1][31:ICACHE_OFFSET_W]);//两条指令在同一个cacheline
 assign  next_PC        = (slot_valid == 2'b11 && pred_redirect1) ? pred_target1                                            :
@@ -127,6 +139,19 @@ wire        pred_btb1      = btb_query_hit[1] &&
                               (query_taken[1] && (query_type[1] == TYPE_COND)));
 wire        pred_redirect1 = pred_ras1 || pred_btb1;
 wire [31:0] pred_target1   = pred_ras1 ? ras_query_target[1] : btb_query_target[1];
+`ifdef SCHOOL_WIDE
+// The existing two translation probes authorize one aligned physical RAM line.
+// An aligned 16-byte line cannot cross the smallest supported (4 KiB) page,
+// DMW segment or executable-RAM window. Extra words therefore share its PA,
+// permissions and MAT. Only a sequential, non-redirecting packet may expand.
+// Carry this decision through both following stages; never infer it from live
+// CSR/predictor inputs when the response eventually returns.
+wire wide_line_expand = SCHOOL_RAM_PROFILE && (slot_valid == 2'b11) &&
+                        pair_permitted && (slot_pc[1] == pc + 32'd4) &&
+                        !pred_redirect0 && !pred_redirect1 && !pc[3];
+assign preIF1_wide_count = wide_line_expand ? (3'd4 - {1'b0, pc[3:2]}) :
+                          {2'b00, slot_valid[0]} + {2'b00, slot_valid[1]};
+`endif
 //----------------------pred{end}-------------------------------------------------
 
 //------------------------{uncache}begin-------------------------//
@@ -134,7 +159,7 @@ wire [1:0] inst_mat      = (csr_CRMD_DA  && !csr_CRMD_PG)                   ? cs
                            (!csr_CRMD_DA &&  csr_CRMD_PG &&  dmw_found0[0]) ? dmw_mat0[0]   :
                            (!csr_CRMD_DA &&  csr_CRMD_PG && !dmw_found0[0]) ? s0_mat[0]     :
                                                                               2'b0;
-wire       uncache_fetch = (inst_mat == 2'b00);//uncache只发一个
+wire       uncache_fetch = SCHOOL_RAM_PROFILE ? (inst_mat != 2'b01) : (inst_mat == 2'b00);//uncache只发一个
 //------------------------{uncache}end-------------------------//
 
 //------------------------{branch prediction}begin------------------//
@@ -142,7 +167,7 @@ wire       uncache_fetch = (inst_mat == 2'b00);//uncache只发一个
 assign  query_valid[0] = preIF1_valid;//preIF1_valid表示指令有效
 assign  query_pc[0]    = slot_pc[0];          //拿pc
 //【优·EXP11 查表的可以不用cancel信号取消，减少前递】
-assign  query_valid[1] = preIF1_valid & same_cacheline & ~uncache_fetch & ~preIF1_ex;//preIF1_valid表示指令有效
+assign  query_valid[1] = preIF1_valid & same_cacheline & pair_permitted & ~uncache_fetch & ~preIF1_ex;//preIF1_valid表示指令有效
 assign  query_pc[1]    = slot_pc[1];          //拿pc
 //------------------------{branch prediction}end------------------//
 
@@ -151,7 +176,7 @@ wire  ex_ADEF[ISSUE - 1 : 0];
 //assign  ex_ADEF[0] = (pc[1:0] != 2'b00);
 generate
     for (i = 0; i < ISSUE; i = i + 1) begin : gen_ex_adef
-        assign  ex_ADEF[i] = slot_pc[i][1:0] != 2'b00;
+        assign  ex_ADEF[i] = (slot_pc[i][1:0] != 2'b00) || platform_fetch_fault[i];
     end
 endgenerate
 
@@ -187,6 +212,39 @@ generate
 endgenerate
 //------------------------{虚地址转物理地址}end-------------------------//
 
+// All five executable M01 ranges start and end at 16-byte line boundaries.
+function automatic logic executable_ram(input logic [31:0] pa);
+    return pa[31:28] == 4'h0 || pa[31:24] == 8'h1c ||
+           pa[31:30] == 2'b01 || pa[31:29] == 3'b100 || pa[31:30] == 2'b11;
+endfunction
+
+generate
+    if (SCHOOL_RAM_PROFILE) begin : school_fetch_permissions
+        for (genvar n = 0; n < ISSUE; n = n + 1) begin : word
+            wire paged = !csr_CRMD_DA && csr_CRMD_PG;
+            wire direct_mode = csr_CRMD_DA && !csr_CRMD_PG;
+            wire translation_fault = ex_tlb_reload0[n] || ex_tlb_preif_unvalid[n] || ex_tlb_plv0[n];
+            assign fetch_paddr[n] = direct_mode ? slot_pc[n] :
+                                    paged && dmw_found0[n] ? {dmw_pseg0[n],slot_pc[n][28:0]} :
+                                    paged ? tlb_paddr[n] : 32'd0;
+            // An invalid TLB result has no usable PA. Preserve its original fault code.
+            assign platform_fetch_fault[n] = !translation_fault &&
+                (!(direct_mode || paged) || !executable_ram(fetch_paddr[n]));
+        end
+        wire [1:0] second_mat = csr_CRMD_DA ? csr_CRMD_DATF :
+                                dmw_found0[1] ? dmw_mat0[1] : s0_mat[1];
+        assign pair_permitted = (fetch_paddr[0][31:4] == fetch_paddr[1][31:4]) &&
+                                !ex_ADEF[1] && !ex_tlb_reload0[1] &&
+                                !ex_tlb_preif_unvalid[1] && !ex_tlb_plv0[1] &&
+                                (second_mat == 2'b01);
+    end else begin : original_fetch_address
+        for (genvar n = 0; n < ISSUE; n = n + 1)
+            assign fetch_paddr[n] = tlb_paddr[n];
+        assign platform_fetch_fault = '0;
+        assign pair_permitted = 1'b1;
+    end
+endgenerate
+
 //------------------------{ready_go}begin-------------------------//
 
 assign  preIF1_ready_go = (preIF1_IDLE_stall) ? 1'b0 : 1'b1;
@@ -208,7 +266,7 @@ assign  preIF1_preIF2_bus_slot0 = {
                                    ex_tlb_reload0[0], ex_tlb_preif_unvalid[0], ex_tlb_plv0[0],
                                    dmw_found0[0]    , dmw_pseg0[0]           ,
                                    inst_mat         ,// 必须是本模块算的 inst_mat，不是 s0_mat
-                                   tlb_paddr[0]     ,
+                                   fetch_paddr[0]   ,
                                    btb_query_hit[0] , btb_query_target[0]    ,
                                    ras_query_hit[0] , ras_query_target[0]    ,
                                    query_type[0]    , query_taken[0]         ,
@@ -223,7 +281,7 @@ generate
                                     ex_ADEF[i]       ,
                                     ex_tlb_reload0[i], ex_tlb_preif_unvalid[i], ex_tlb_plv0[i],
                                     dmw_found0[i]    , dmw_pseg0[i]           ,
-                                    tlb_paddr[i]     ,// 注意：这里后面不要拼 s0_mat
+                                    fetch_paddr[i]   ,// 注意：这里后面不要拼 s0_mat
                                     btb_query_hit[i] , btb_query_target[i]    ,
                                     ras_query_hit[i] , ras_query_target[i]    ,
                                     query_type[i]    , query_taken[i]         ,

@@ -9,6 +9,9 @@ module rename_rob #(
 `ifdef SCHOOL_OOO
     input wire [31:0] branch_retire_block,
     input wire park_load_completion,
+`ifdef SCHOOL_WIDE
+    input wire [2:0] complete_park,
+`endif
     output wire [63:0] issue_ready_bits,
     output wire [4:0] oldest_rob,
     input wire memory_head_valid, memory_head_is_store, store_retire_ready,
@@ -161,10 +164,10 @@ module rename_rob #(
             end
         end
     end
-    logic commit_open;
+    logic commit_open, commit_branch_seen;
     integer ci;
     always @* begin
-        commit_count=0; commit_open=normal_events; ci=0;
+        commit_count=0; commit_open=normal_events; commit_branch_seen=0; ci=0;
         for(integer l=0;l<3;l=l+1) begin
             commit[l]='0; ci=(int'(head)+l)%32;
             if(l<RETIRE_WIDTH && l<int'(rob_count) && commit_open) begin
@@ -172,6 +175,7 @@ module rename_rob #(
 `ifdef SCHOOL_OOO
                 // Check the reserved LSQ identity and FIFO credit before any retirement state moves.
                 else if(entries[ci].instruction.is_branch && INTEGRATED_CONTROL && branch_retire_block[ci]) commit_open=0;
+                else if(entries[ci].instruction.is_branch && INTEGRATED_CONTROL && commit_branch_seen) commit_open=0;
                 else if (entries[ci].instruction.needs_lsq &&
                          (!memory_head_valid || memory_head_rob != ci[4:0] ||
                           (memory_head_is_store && !store_retire_ready))) commit_open=0;
@@ -184,6 +188,7 @@ module rename_rob #(
                     commit[l].pnew=entries[ci].identity.pnew;
                     commit[l].pold=entries[ci].identity.pold;
                     commit_count=commit_count+1;
+                    if(entries[ci].instruction.is_branch) commit_branch_seen=1;
                 end
             end
         end
@@ -209,7 +214,11 @@ module rename_rob #(
             complete_ready[l]=resetn && (state==NORMAL || state==DRAIN) && complete_match[l] && !complete_duplicate[l];
             write_valid[l]=complete_valid[l] && complete_ready[l] && complete[l].dst_valid &&
                 `ifdef SCHOOL_OOO
+`ifdef SCHOOL_WIDE
+                !(INTEGRATED_CONTROL && complete_park[l]) &&
+`else
                 !(INTEGRATED_CONTROL && l==1 && park_load_completion) &&
+`endif
 `endif
                 !complete[l].exception && !entries[complete[l].rob].cancelled &&
                 !(recovery_accept && age(complete[l].rob)>=int'(event_keep));
@@ -244,7 +253,11 @@ module rename_rob #(
                 r=int'(complete[l].rob); entries[r].token<=0;
                 if(
 `ifdef SCHOOL_OOO
+`ifdef SCHOOL_WIDE
+                    !(INTEGRATED_CONTROL && complete_park[l]) &&
+`else
                     !(INTEGRATED_CONTROL && l==1 && park_load_completion) &&
+`endif
 `endif
                     !entries[r].cancelled && !(recovery_accept && age(complete[l].rob)>=int'(event_keep))) begin
                     entries[r].done<=1; entries[r].exception<=complete[l].exception;

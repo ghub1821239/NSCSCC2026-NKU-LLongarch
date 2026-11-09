@@ -1,6 +1,11 @@
 module regfile#(
     parameter  ISSUE = 2
 )(
+`ifdef SCHOOL_WIDE
+    input wire ooo_we3,
+    input wire [4:0] ooo_waddr3,
+    input wire [31:0] ooo_wdata3,
+`endif
     input  wire        clk,
     input  wire        resetn,
     // READ PORT 1
@@ -39,6 +44,10 @@ always @(posedge clk) begin
                 rf[waddr[1]] <= wdata[1];
             end
         end
+`ifdef SCHOOL_WIDE
+        // Ordered retirement: the youngest writer wins a same-cycle WAW.
+        if (ooo_we3 && ooo_waddr3 != 0) rf[ooo_waddr3] <= ooo_wdata3;
+`endif
     end
 end
 

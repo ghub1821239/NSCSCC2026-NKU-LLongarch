@@ -53,6 +53,19 @@ module mycpu_core #(
     input  wire [ 7:0]         hw_int_in
 );
 //------------------------{5-stage pipeline control signals define}begin-------------------------//
+// Select the private platform profile once for all existing pipeline stages.
+localparam bit SCHOOL_RAM_PROFILE =
+`ifndef MIPS_TEACHING
+    1'b0;
+`elsif SCHOOL_OOO
+`ifdef SCHOOL_CACHED_RAM
+    1'b1;
+`else
+    1'b0;
+`endif
+`else
+    1'b0;
+`endif
 wire  valid_in;
 wire  preIF1_preIF2_valid;
 wire  preIF2_IF_valid;
@@ -106,7 +119,7 @@ assign  EXE1_allow_in       = !EXE1_valid || (EXE2_allow_in && EXE1_ready_go);
 assign  EXE2_allow_in       = !EXE2_valid || (MEM_allow_in && EXE2_ready_go);
 assign  MEM_allow_in        = !MEM_valid || (WB_allow_in && MEM_ready_go);
 `ifdef SCHOOL_OOO
-assign WB_allow_in = !WB_valid || (WB_ready_go && (!ooo_complete_valid || ooo_complete_ready[0]));
+assign WB_allow_in = !WB_valid || (WB_ready_go && (!ooo_complete_valid || ooo_source_ready[0]));
 `else
 assign  WB_allow_in         = !WB_valid || (WB_ready_go);
 `endif
@@ -186,6 +199,11 @@ reg ooo_fault_halted;
     } control_t;
 
 control_t ooo_dispatch_ctl, branch_ctl[0:31];
+`ifdef SCHOOL_WIDE
+school_control_t ooo_wide_control[0:2];
+wire [2:0] preIF1_wide_count, preIF2_wide_count, ooo_if_count;
+wire [155:0] ooo_if_packet[0:3];
+`endif
 reg [31:0] ooo_side_live, branch_resolved, branch_pending, branch_outcome;
 reg [31:0] branch_successor[0:31];
 wire ooo_recovery_busy, ooo_recovery_done;
@@ -200,8 +218,22 @@ function automatic logic keep_row(input logic [4:0] rob, head, boundary, input l
     end
 endfunction
 wire ooo_head_fault = ooo_recovery_accept && ooo_recovery_event.exception;
+`ifdef SCHOOL_WIDE
+reg ooo_false_hit_fire;
+reg [31:0] ooo_false_hit_next;
+always @* begin
+    ooo_false_hit_fire=0; ooo_false_hit_next=0;
+    for(integer d=0; d<3; d=d+1) if(d<int'(ooo_dispatch_take) &&
+        !ooo_wide_control[d].is_branch && !ooo_wide_control[d].fault &&
+        ooo_wide_control[d].pred_next!=ooo_dispatch[d].pc+32'd4) begin
+        ooo_false_hit_fire=1; ooo_false_hit_next=ooo_dispatch[d].pc+32'd4;
+    end
+end
+`else
 wire ooo_false_hit_fire = ooo_dispatch_take != 0 && !ooo_dispatch_ctl.is_branch &&
                           !ooo_dispatch_ctl.fault && ooo_dispatch_ctl.pred_next != ooo_dispatch[0].pc + 32'd4;
+wire [31:0] ooo_false_hit_next = ooo_dispatch[0].pc + 32'd4;
+`endif
 reg ooo_branch_request_valid;
 reg [4:0] ooo_branch_request_rob;
 always @* begin
@@ -215,6 +247,28 @@ always @* begin
     end
 end
 wire [31:0] branch_retire_block = branch_pending | ~branch_resolved;
+wire [4:0] ooo_source_ready, ooo_source_accept;
+wire [4:0] ooo_source_valid;
+completion_t ooo_source[0:4];
+wire [2:0] ooo_complete_valid_bus;
+wire [2:0] ooo_complete_park;
+wire [2:0] ooo_start_valid_bus;
+`ifdef SCHOOL_WIDE
+wire [1:0] ooo_fast_pick_valid, ooo_fast_result_valid, ooo_fast_start_ready;
+allocation_t ooo_fast_pick_id[0:1], ooo_fast_result_id[0:1];
+wire [18:0] ooo_fast_op[0:1];
+wire [31:0] ooo_fast_a[0:1], ooo_fast_b[0:1], ooo_fast_result[0:1];
+wire [31:0] ooo_fast_src0[0:1], ooo_fast_src1[0:1];
+reg [31:0] ooo_result_value[0:31];
+wire [31:0] ooo_retire_value[0:2];
+`ifdef SCHOOL_PERF3
+localparam integer SCHOOL_RETIRE_WIDTH = 3;
+`else
+localparam integer SCHOOL_RETIRE_WIDTH = 2;
+`endif
+`else
+localparam integer SCHOOL_RETIRE_WIDTH = 1;
+`endif
 wire [2:0] ooo_start_ready, ooo_start_accept, ooo_complete_ready, ooo_complete_accept;
 wire [4:0] ooo_start_rob[0:2];
 wire [5:0] ooo_read_addr[0:5];
@@ -254,15 +308,25 @@ always @(posedge clk) begin
             branch_outcome[tag_exe1.rob] <= ooo_branch_taken;
             branch_successor[tag_exe1.rob] <= ooo_branch_next;
         end
-        if (ooo_complete_accept[0] && completion_kept && branch_ctl[tag_wb.rob].is_branch)
+        if (ooo_source_accept[0] && completion_kept && branch_ctl[tag_wb.rob].is_branch)
             branch_pending[tag_wb.rob] <= branch_successor[tag_wb.rob] != branch_ctl[tag_wb.rob].pred_next;
-        if (ooo_commit[0].valid) ooo_side_live[ooo_commit[0].rob] <= 0;
+        for (integer c=0; c<3; c=c+1)
+            if (ooo_commit[c].valid) ooo_side_live[ooo_commit[c].rob] <= 0;
+`ifdef SCHOOL_WIDE
+        for(integer d=0; d<3; d=d+1) if(d<int'(ooo_dispatch_take)) begin
+            branch_ctl[ooo_allocation[d].rob]<=ooo_wide_control[d];
+            ooo_side_live[ooo_allocation[d].rob]<=1;
+            branch_resolved[ooo_allocation[d].rob]<=0;
+            branch_pending[ooo_allocation[d].rob]<=0;
+        end
+`else
         if (ooo_dispatch_take != 0) begin
             branch_ctl[ooo_allocation[0].rob] <= ooo_dispatch_ctl;
             ooo_side_live[ooo_allocation[0].rob] <= 1;
             branch_resolved[ooo_allocation[0].rob] <= 0;
             branch_pending[ooo_allocation[0].rob] <= 0;
         end
+`endif
     end
 end
 
@@ -299,10 +363,20 @@ reg [31:0] store_bad_vaddr;
 reg [3:0] ooo_lsq_count;
 wire [3:0] ooo_lsq_free = 4'd8 - ooo_lsq_count;
 wire [4:0] ooo_oldest_load_rob = load_rob_queue[load_head];
-wire load_allocate = (ooo_dispatch_take != 0) && ooo_dispatch[0].needs_lsq;
-wire load_retire = (ooo_lsq_count != 0) && ooo_commit[0].valid &&
-                   (ooo_commit[0].rob == ooo_oldest_load_rob);
-wire mem_head_match = (ooo_lsq_count != 0) && ooo_oldest_load_rob == ooo_head_rob;
+reg load_allocate;
+reg [4:0] memory_allocation_rob;
+always @* begin
+    load_allocate=0; memory_allocation_rob=0;
+    // Dispatch admits at most one memory operation, at any prefix position.
+    for(integer d=0; d<3; d=d+1) if(d<int'(ooo_dispatch_take) && ooo_dispatch[d].needs_lsq) begin
+        load_allocate=1; memory_allocation_rob=ooo_allocation[d].rob;
+    end
+end
+wire load_retire = (ooo_lsq_count != 0) &&
+                   ((ooo_commit[0].valid && ooo_commit[0].rob == ooo_oldest_load_rob) ||
+                    (ooo_commit[1].valid && ooo_commit[1].rob == ooo_oldest_load_rob) ||
+                    (ooo_commit[2].valid && ooo_commit[2].rob == ooo_oldest_load_rob));
+wire mem_head_match = (ooo_lsq_count != 0);
 wire store_selected = fifo_count != 0;
 wire store_addr_fire = store_selected && data_sram_req && data_sram_addr_ok;
 wire store_rsp_fire = store_selected && data_sram_data_ok && (store_sent || store_addr_fire);
@@ -358,7 +432,7 @@ always @(posedge clk) begin
             lsq_is_store[load_tail] <= ooo_dispatch_store;
             lsq_prepared[load_tail] <= 0;
             lsq_permitted[load_tail] <= 0;
-            load_rob_queue[load_tail] <= ooo_allocation[0].rob;
+            load_rob_queue[load_tail] <= memory_allocation_rob;
             load_tail <= load_tail + 1'b1;
         end
         if (store_prepare_fire && store_row_kept) begin
@@ -402,7 +476,7 @@ always @(posedge clk) begin
             store_bad_vaddr <= EXE2_ex ? ooo_load_vaddr : 0;
             store_state <= STORE_RESULT;
         end
-        STORE_RESULT: if (ooo_complete_accept[2]) store_state <= STORE_IDLE;
+        STORE_RESULT: if (ooo_source_accept[2]) store_state <= STORE_IDLE;
         default: store_state <= STORE_IDLE;
     endcase
 end
@@ -508,58 +582,139 @@ always @(posedge clk) begin
                 load_value <= data_sram_rdata;
                 load_state <= LOAD_RESULT;
             end
-            LOAD_RESULT: if (ooo_complete_accept[1]) load_state <= LOAD_IDLE;
+            LOAD_RESULT: if (ooo_source_accept[1]) load_state <= LOAD_IDLE;
         endcase
     end
 end
 
 assign ooo_start_rob[0] = ooo_pick_id.rob;
-assign ooo_start_rob[1] = '0;
-assign ooo_start_rob[2] = '0;
 assign ooo_read_addr[0] = ooo_pick_id.src0;
 assign ooo_read_addr[1] = ooo_pick_id.src1;
-// Width-one retirement can use a spare physical read port.
-assign ooo_read_addr[2] = ooo_commit[0].pnew;
-assign ooo_read_addr[3] = '0;
-assign ooo_read_addr[4] = '0;
-assign ooo_read_addr[5] = '0;
-always @* begin
-    ooo_complete[0] = '0;
-    ooo_complete[0].rob = tag_wb.rob;
-    ooo_complete[0].dst_valid = tag_wb.dst_valid;
-    ooo_complete[0].pdst = tag_wb.pnew;
-    ooo_complete[0].value = tag_wb.dst_valid ? ooo_wb_data[0] : 0;
-    if (tag_wb.valid && branch_ctl[tag_wb.rob].fault) begin
-        ooo_complete[0].exception = 1;
-        ooo_complete[0].code = branch_ctl[tag_wb.rob].code;
-        ooo_complete[0].info = branch_ctl[tag_wb.rob].info;
-    end
-    ooo_complete[1] = '0;
-    ooo_complete[1].rob = load_owner_id.rob;
-    ooo_complete[1].dst_valid = load_owner_id.dst_valid;
-    ooo_complete[1].pdst = load_owner_id.pnew;
-    ooo_complete[1].value = load_owner_id.dst_valid ? load_value : 0;
-    ooo_complete[1].exception = load_failed;
-    ooo_complete[1].code = load_exception_code;
-    ooo_complete[1].info = load_fault_address;
-    ooo_complete[2] = '0;
-    ooo_complete[2].rob = store_owner_id.rob;
-    ooo_complete[2].exception = store_failed;
-    ooo_complete[2].code = store_code;
-    ooo_complete[2].info = store_bad_vaddr;
+assign ooo_start_valid_bus[0] = ooo_pick_valid && EXE1_allow_in;
+`ifdef SCHOOL_WIDE
+generate for (genvar f=0; f<2; f=f+1) begin: fast_identity_ports
+    assign ooo_start_rob[f+1] = ooo_fast_pick_id[f].rob;
+    assign ooo_read_addr[2*f+2] = ooo_fast_pick_id[f].src0;
+    assign ooo_read_addr[2*f+3] = ooo_fast_pick_id[f].src1;
+    assign ooo_fast_src0[f] = ooo_read_data[2*f+2];
+    assign ooo_fast_src1[f] = ooo_read_data[2*f+3];
+    assign ooo_start_valid_bus[f+1] = ooo_fast_pick_valid[f] && ooo_fast_start_ready[f];
+end endgenerate
+generate for (genvar c=0; c<3; c=c+1) begin: retirement_value_ports
+    assign ooo_retire_value[c] = ooo_commit[c].dst_valid ? ooo_result_value[ooo_commit[c].rob] : 0;
+end endgenerate
+// Completion ownership is checked by the ROB before this value is captured.
+// A row cannot be reused until every previous token, including cancellation, drains.
+always @(posedge clk) begin
+    for (integer c=0; c<3; c=c+1)
+        if (ooo_complete_accept[c] && !ooo_complete_park[c] && !ooo_complete[c].exception)
+            ooo_result_value[ooo_complete[c].rob] <= ooo_complete[c].value;
 end
-rename_rob #(.RETIRE_WIDTH(1),.INTEGRATED_CONTROL(1)) u_rename_rob (
+`else
+assign ooo_start_rob[1] = 0;
+assign ooo_start_rob[2] = 0;
+assign ooo_start_valid_bus[2:1] = 0;
+assign ooo_read_addr[2] = ooo_commit[0].pnew;
+assign ooo_read_addr[3] = 0;
+assign ooo_read_addr[4] = 0;
+assign ooo_read_addr[5] = 0;
+`endif
+always @* begin
+    ooo_source[0] = '0;
+    ooo_source[0].rob = tag_wb.rob;
+    ooo_source[0].dst_valid = tag_wb.dst_valid;
+    ooo_source[0].pdst = tag_wb.pnew;
+    ooo_source[0].value = tag_wb.dst_valid ? ooo_wb_data[0] : 0;
+    if (tag_wb.valid && branch_ctl[tag_wb.rob].fault) begin
+        ooo_source[0].exception = 1;
+        ooo_source[0].code = branch_ctl[tag_wb.rob].code;
+        ooo_source[0].info = branch_ctl[tag_wb.rob].info;
+    end
+    ooo_source[1] = '0;
+    ooo_source[1].rob = load_owner_id.rob;
+    ooo_source[1].dst_valid = load_owner_id.dst_valid;
+    ooo_source[1].pdst = load_owner_id.pnew;
+    ooo_source[1].value = load_owner_id.dst_valid ? load_value : 0;
+    ooo_source[1].exception = load_failed;
+    ooo_source[1].code = load_exception_code;
+    ooo_source[1].info = load_fault_address;
+    ooo_source[2] = '0;
+    ooo_source[2].rob = store_owner_id.rob;
+    ooo_source[2].exception = store_failed;
+    ooo_source[2].code = store_code;
+    ooo_source[2].info = store_bad_vaddr;
+end
+`ifdef SCHOOL_WIDE
+always @* begin
+    for (integer f=0; f<2; f=f+1) begin
+        ooo_source[f+3] = '0;
+        ooo_source[f+3].rob = ooo_fast_result_id[f].rob;
+        ooo_source[f+3].dst_valid = ooo_fast_result_id[f].dst_valid;
+        ooo_source[f+3].pdst = ooo_fast_result_id[f].pnew;
+        ooo_source[f+3].value = ooo_fast_result_id[f].dst_valid ? ooo_fast_result[f] : 0;
+    end
+end
+assign ooo_source_valid = {ooo_fast_result_valid, ooo_store_complete_valid, ooo_load_complete_valid, ooo_complete_valid};
+reg [2:0] completion_cursor;
+reg [2:0] completion_source[0:2];
+reg [2:0] selected_valid, selected_park;
+reg [4:0] selected_ready, selected_accept;
+integer selected_count, candidate_source;
+always @* begin
+    selected_count=0; selected_valid=0; selected_park=0;
+    selected_ready=0; selected_accept=0; candidate_source=0;
+    for (integer c=0; c<3; c=c+1) begin ooo_complete[c]='0; completion_source[c]=0; end
+    for (integer offset=0; offset<5; offset=offset+1) begin
+        candidate_source=int'(completion_cursor)+offset;
+        if (candidate_source>=5) candidate_source=candidate_source-5;
+        if (ooo_source_valid[candidate_source] && selected_count<3) begin
+            ooo_complete[selected_count]=ooo_source[candidate_source];
+            completion_source[selected_count]=candidate_source[2:0];
+            selected_valid[selected_count]=1;
+            selected_park[selected_count]=candidate_source==1 && load_park_result;
+            selected_count=selected_count+1;
+        end
+    end
+    for (integer c=0; c<3; c=c+1) if(selected_valid[c]) begin
+        selected_ready[completion_source[c]]=ooo_complete_ready[c];
+        selected_accept[completion_source[c]]=ooo_complete_accept[c];
+    end
+end
+assign ooo_complete_valid_bus=selected_valid;
+assign ooo_complete_park=selected_park;
+assign ooo_source_ready=selected_ready;
+assign ooo_source_accept=selected_accept;
+always @(posedge clk) begin
+    if(!resetn) completion_cursor<=0;
+    else for(integer c=0; c<3; c=c+1) if(ooo_complete_accept[c])
+        completion_cursor<=completion_source[c]==4 ? 0 : completion_source[c]+1'b1;
+end
+`else
+assign ooo_source_valid={2'b00,ooo_store_complete_valid,ooo_load_complete_valid,ooo_complete_valid};
+assign ooo_complete_valid_bus=ooo_source_valid[2:0];
+assign ooo_complete_park={1'b0,load_park_result,1'b0};
+assign ooo_source_ready={2'b00,ooo_complete_ready};
+assign ooo_source_accept={2'b00,ooo_complete_accept};
+always @* begin
+    for(integer c=0; c<3; c=c+1) ooo_complete[c]=ooo_source[c];
+    ooo_source[3]='0; ooo_source[4]='0;
+end
+`endif
+rename_rob #(.RETIRE_WIDTH(SCHOOL_RETIRE_WIDTH),.INTEGRATED_CONTROL(1)) u_rename_rob (
     .clk(clk), .resetn(resetn),
     .dispatch_count(ooo_dispatch_count), .dispatch(ooo_dispatch),
     .iq_free(ooo_iq_free), .lsq_free(ooo_lsq_free),
     .dispatch_take(ooo_dispatch_take), .allocation(ooo_allocation),
+    `ifdef SCHOOL_WIDE
+    .complete_park(ooo_complete_park),
+`endif
     .branch_retire_block(branch_retire_block), .park_load_completion(load_park_result),
     .issue_ready_bits(ooo_phys_ready), .oldest_rob(ooo_head_rob),
     .memory_head_valid(mem_head_match), .memory_head_rob(ooo_oldest_load_rob),
     .memory_head_is_store(lsq_is_store[load_head]), .store_retire_ready(store_retire_ready),
-    .start_valid({2'b00, ooo_pick_valid && EXE1_allow_in}),
+    .start_valid(ooo_start_valid_bus),
     .start_rob(ooo_start_rob), .start_ready(ooo_start_ready), .start_accept(ooo_start_accept),
-    .complete_valid({ooo_store_complete_valid, ooo_load_complete_valid, ooo_complete_valid}), .complete(ooo_complete),
+    .complete_valid(ooo_complete_valid_bus), .complete(ooo_complete),
     .complete_ready(ooo_complete_ready), .complete_accept(ooo_complete_accept),
     .read_addr(ooo_read_addr), .read_data(ooo_read_data), .read_ready(),
     .commit_count(ooo_commit_count), .commit(ooo_commit),
@@ -584,10 +739,23 @@ end
 
 wire retire_fire = ooo_commit[0].valid;
 wire retire_write = retire_fire && ooo_commit[0].dst_valid;
+`ifdef SCHOOL_WIDE
+wire [31:0] retire_data = ooo_retire_value[0];
+`else
 wire [31:0] retire_data = retire_write ? ooo_read_data[2] : 0;
+`endif
 genvar port;
 generate for (port=0;port<ISSUE;port=port+1) begin: school_retirement_ports
     assign ooo_no_forward[port] = 0;
+`ifdef SCHOOL_WIDE
+    assign rf_we[port] = ooo_commit[port].valid && ooo_commit[port].dst_valid;
+    assign rf_waddr[port] = rf_we[port] ? ooo_commit[port].dst : 0;
+    assign rf_wdata[port] = ooo_retire_value[port];
+    assign debug_commit_valid[port] = ooo_commit[port].valid || (port==0 && ooo_head_fault);
+    assign debug_commit_exception[port] = port==0 && ooo_head_fault;
+    assign debug_commit_pc[port*32+:32] = port==0 && ooo_head_fault ? ooo_recovery_event.pc :
+                                        ooo_commit[port].valid ? ooo_commit[port].pc : 0;
+`else
     assign rf_we[port] = port == 0 && retire_write;
     assign rf_waddr[port] = port == 0 && retire_write ? ooo_commit[0].dst : 0;
     assign rf_wdata[port] = port == 0 ? retire_data : 0;
@@ -595,6 +763,7 @@ generate for (port=0;port<ISSUE;port=port+1) begin: school_retirement_ports
     assign debug_commit_exception[port] = port == 0 && ooo_head_fault;
     assign debug_commit_pc[port*32+:32] = port == 0 && ooo_head_fault ? ooo_recovery_event.pc :
                                          port == 0 && retire_fire ? ooo_commit[0].pc : 0;
+`endif
     assign debug_commit_rf_wen[port*4+:4] = {4{rf_we[port]}};
     assign debug_commit_rf_wnum[port*5+:5] = rf_waddr[port];
     assign debug_commit_rf_wdata[port*32+:32] = rf_wdata[port];
@@ -607,6 +776,10 @@ assign debug_wb_rf_wdata = rf_wdata[0];
 
 //regfile instantiation
 regfile u_regfile(
+`ifdef SCHOOL_WIDE
+    .ooo_we3(ooo_commit[2].valid && ooo_commit[2].dst_valid),
+    .ooo_waddr3(ooo_commit[2].dst), .ooo_wdata3(ooo_retire_value[2]),
+`endif
     .clk    (clk       ),
     .resetn (resetn    ),
     .raddr1 (rf_raddr1 ),
@@ -1237,16 +1410,23 @@ btb u_btb(
 wire        query_taken     [ISSUE-1:0];
 wire        update_taken;
 `ifdef SCHOOL_OOO
-wire [4:0] training_rob = ooo_commit[0].rob;
-wire train_control = ooo_commit[0].valid && branch_ctl[training_rob].is_branch;
+reg [4:0] training_rob;
+reg [31:0] training_pc;
+reg train_control;
+always @* begin
+    training_rob=0; training_pc=0; train_control=0;
+    for(integer c=0; c<3; c=c+1) if(ooo_commit[c].valid && branch_ctl[ooo_commit[c].rob].is_branch) begin
+        training_rob=ooo_commit[c].rob; training_pc=ooo_commit[c].pc; train_control=1;
+    end
+end
 assign update_valid = train_control && ((branch_outcome[training_rob] != branch_ctl[training_rob].pred_taken) ||
                        (branch_outcome[training_rob] && branch_successor[training_rob] != branch_ctl[training_rob].pred_next));
-assign update_pc = ooo_commit[0].pc;
+assign update_pc = training_pc;
 assign update_target = branch_ctl[training_rob].target;
 assign update_type = branch_ctl[training_rob].kind;
 assign update_taken = branch_outcome[training_rob];
 assign bht_update_valid = train_control && branch_ctl[training_rob].kind == 0;
-assign bht_update_pc = ooo_commit[0].pc;
+assign bht_update_pc = training_pc;
 assign bht_update_taken = branch_outcome[training_rob];
 assign bht_update_ghr = branch_ctl[training_rob].ghr;
 `endif
@@ -1324,7 +1504,7 @@ always @(posedge clk) begin
         `ifdef SCHOOL_OOO
         br_afterpred_taken_r <= (ooo_recovery_accept && !ooo_recovery_event.exception) || ooo_false_hit_fire;
         br_afterpred_target_r <= ooo_recovery_accept ? branch_successor[ooo_recovery_event.rob] :
-                                 ooo_dispatch[0].pc + 32'd4;
+                                 ooo_false_hit_next;
 `else
         br_afterpred_taken_r  <= (flush || cacop_need_cancel) ? 1'b0
                                  : br_afterpred_taken;
@@ -1438,13 +1618,15 @@ assign        ipi_int_in            = 1'h0;
 
 
 //----------------Icache 相关信号-----------
-assign  inst_uncache_valid = (inst_mat == 2'b00);
+assign  inst_uncache_valid = SCHOOL_RAM_PROFILE ? (inst_mat != 2'b01) : (inst_mat == 2'b00);
 assign  inst_uncache_wr    = inst_wr;
 //---------------------------------------------
 
 //----------------Dcache 相关信号-----------
 `ifdef SCHOOL_OOO
-assign data_uncache_valid = store_selected ? (fifo_rows[fifo_head].mat == 2'b00) : (data_mat == 2'b00);
+wire [1:0] request_data_mat = store_selected ? fifo_rows[fifo_head].mat : data_mat;
+assign data_uncache_valid = SCHOOL_RAM_PROFILE ? (request_data_mat != 2'b01) :
+                            store_selected ? (fifo_rows[fifo_head].mat == 2'b00) : (data_mat == 2'b00);
 assign data_uncache_wr    = issue_fifo_write;
 `else
 assign  data_uncache_valid = (data_mat == 2'b00);
@@ -1453,6 +1635,7 @@ assign  data_uncache_wr    = data_wr;
 //---------------------------------------------
 
 csr_regfile #(
+    .SCHOOL_RAM_PROFILE          (SCHOOL_RAM_PROFILE),
     .TLBNUM                 (TLBNUM                 ),
     .ISSUE                  (ISSUE                  )
 )u_csr_regfile (
@@ -1550,11 +1733,15 @@ csr_regfile #(
 
 //------------------------{5-stage pipeline instantiation}begin-------------------------//
 pre_IF1 #(
+    .SCHOOL_RAM_PROFILE          (SCHOOL_RAM_PROFILE),
     .slot0_outbus_width      (preIF1_preIF2_slot0_bus_width ),
     .outbus_width            (preIF1_preIF2_bus_width       ),
     .ISSUE                   (ISSUE                         )
 ) u_pre_IF1
 (
+`ifdef SCHOOL_WIDE
+    .preIF1_wide_count(preIF1_wide_count),
+`endif
     .clk                     (clk                           ),
     .resetn                  (resetn                        ),
     //control signal
@@ -1613,12 +1800,16 @@ pre_IF1 #(
 );
 
 pre_IF2 #(
+    .SCHOOL_RAM_PROFILE          (SCHOOL_RAM_PROFILE),
     .slot0_inbus_width            (preIF1_preIF2_slot0_bus_width ),
     .inbus_width                  (preIF1_preIF2_bus_width       ),
     .outbus_width                 (preIF2_IF_bus_width           ),
     .ISSUE                        (ISSUE                         )
 ) u_pre_IF2
 (
+`ifdef SCHOOL_WIDE
+    .preIF1_wide_count(preIF1_wide_count), .preIF2_wide_count(preIF2_wide_count),
+`endif
     .clk                          (clk                           ),
     .resetn                       (resetn                        ),
     //control signal
@@ -1659,6 +1850,9 @@ fetch #(
     .outbus_width          (IF_ID_bus_width         ),
     .ISSUE                 (ISSUE                   )
 )u_fetch(
+`ifdef SCHOOL_WIDE
+    .preIF2_wide_count(preIF2_wide_count), .ooo_if_packet(ooo_if_packet), .ooo_if_count(ooo_if_count),
+`endif
     .clk                   (clk                     ),
     .resetn                (resetn                  ),
     //control signal
@@ -1709,6 +1903,12 @@ decode #(
     .ooo_pick_load(ooo_pick_load), .ooo_recovery_clear(ooo_recovery_accept), .ooo_fault_halted(ooo_fault_halted),
     .ooo_pick_valid(ooo_pick_valid), .ooo_pick_id(ooo_pick_id), .ooo_start_fire(ooo_start_accept[0]),
     .ooo_src0_value(ooo_read_data[0]), .ooo_src1_value(ooo_read_data[1]),
+`ifdef SCHOOL_WIDE
+    .ooo_if_packet(ooo_if_packet), .ooo_if_count(ooo_if_count), .ooo_wide_control(ooo_wide_control),
+    .ooo_fast_pick_valid(ooo_fast_pick_valid), .ooo_fast_pick_id(ooo_fast_pick_id),
+    .ooo_fast_fire(ooo_start_accept[2:1]), .ooo_fast_src0(ooo_fast_src0), .ooo_fast_src1(ooo_fast_src1),
+    .ooo_fast_op(ooo_fast_op), .ooo_fast_a(ooo_fast_a), .ooo_fast_b(ooo_fast_b),
+`endif
 `endif
     .clk                 (clk                     ),
     .resetn              (resetn                  ),
@@ -1791,6 +1991,12 @@ exe1 #(
     .ISSUE              (ISSUE               )
 )u_exe1(
 `ifdef SCHOOL_OOO
+`ifdef SCHOOL_WIDE
+    .ooo_fast_start(ooo_start_accept[2:1]), .ooo_fast_start_ready(ooo_fast_start_ready),
+    .ooo_fast_pick_id(ooo_fast_pick_id), .ooo_fast_op(ooo_fast_op), .ooo_fast_a(ooo_fast_a), .ooo_fast_b(ooo_fast_b),
+    .ooo_fast_result_valid(ooo_fast_result_valid), .ooo_fast_result_id(ooo_fast_result_id),
+    .ooo_fast_result(ooo_fast_result), .ooo_fast_result_accept(ooo_source_accept[4:3]),
+`endif
     .ooo_compare(branch_ctl[tag_exe1.rob].cmp), .ooo_target(branch_ctl[tag_exe1.rob].target), .ooo_branch_taken(ooo_branch_taken), .ooo_branch_next(ooo_branch_next),
 `endif
     .clk                (clk                 ),

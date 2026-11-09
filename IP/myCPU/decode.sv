@@ -7,6 +7,17 @@ module decode #(
     parameter  outbus_width = 244,
     parameter  ISSUE        = 2   
 )(
+`ifdef SCHOOL_WIDE
+    input wire [inbus_width-1:0] ooo_if_packet[0:3],
+    input wire [2:0] ooo_if_count,
+    output school_control_t ooo_wide_control[0:2],
+    output logic [1:0] ooo_fast_pick_valid,
+    output allocation_t ooo_fast_pick_id[0:1],
+    input wire [1:0] ooo_fast_fire,
+    input wire [31:0] ooo_fast_src0[0:1], ooo_fast_src1[0:1],
+    output logic [18:0] ooo_fast_op[0:1],
+    output logic [31:0] ooo_fast_a[0:1], ooo_fast_b[0:1],
+`endif
 `ifdef SCHOOL_OOO
     output wire [1:0]              ooo_dispatch_count,
     output candidate_t             ooo_dispatch[0:2],
@@ -120,15 +131,27 @@ reg                       bus_valid_r [ISSUE - 1 : 0];
 wire    [inbus_width-1:0] bus         [ISSUE - 1 : 0];
 reg                       bus_has_inst;//bus中有未完成的IF的指令
 `ifdef SCHOOL_OOO
+`ifdef SCHOOL_WIDE
+reg [inbus_width-1:0] wide_packet[0:7];
+wire [inbus_width-1:0] dispatch_packet[0:1];
+assign dispatch_packet[0]=wide_packet[0];
+assign dispatch_packet[1]=wide_packet[1];
+reg [3:0] packet_count;
+`else
 reg [inbus_width-1:0] dispatch_packet[0:1];
 reg [1:0] packet_count;
+`endif
 wire simple_integer[ISSUE-1:0];
 wire word_load[ISSUE-1:0], word_store[ISSUE-1:0];
 wire school_branch[ISSUE-1:0];
 wire [2:0] school_compare[ISSUE-1:0];
 wire [31:0] school_target[ISSUE-1:0], school_prediction[ISSUE-1:0];
 wire packet_pop = ooo_dispatch_take != 0;
+`ifdef SCHOOL_WIDE
+wire packet_room = packet_count - {2'b0,ooo_dispatch_take} <= 4;
+`else
 wire packet_room = packet_count == 0 || (packet_count == 1 && packet_pop);
+`endif
 wire unsupported_valid;
 wire [31:0] unsupported_pc, unsupported_inst;
 `endif
@@ -641,6 +664,16 @@ wire incoming1 = IF_ID_bus[1][inbus_width-1];
 always @(posedge clk) begin
     if (!resetn || ID_need_cancel || ooo_recovery_clear || ooo_fault_halted) begin
         packet_count <= 0;
+`ifdef SCHOOL_WIDE
+    end else begin
+        for(integer q=0; q<8; q=q+1)
+            if(q+int'(ooo_dispatch_take)<8) wide_packet[q]<=wide_packet[q+int'(ooo_dispatch_take)];
+        if(IF_ID_valid && ID_can_accept_IF) begin
+            for(integer q=0; q<4; q=q+1)
+                if(q<int'(ooo_if_count)) wide_packet[int'(packet_count)-int'(ooo_dispatch_take)+q]<=ooo_if_packet[q];
+            packet_count<=packet_count-{2'b0,ooo_dispatch_take}+{1'b0,ooo_if_count};
+        end else packet_count<=packet_count-{2'b0,ooo_dispatch_take};
+`else
     end else if (IF_ID_valid && ID_can_accept_IF) begin
         dispatch_packet[0] <= incoming0 ? IF_ID_bus[0] : IF_ID_bus[1];
         dispatch_packet[1] <= IF_ID_bus[1];
@@ -648,6 +681,7 @@ always @(posedge clk) begin
     end else if (packet_pop) begin
         dispatch_packet[0] <= dispatch_packet[1];
         packet_count <= packet_count - 1'b1;
+`endif
     end
 end
 
@@ -673,6 +707,7 @@ always @* begin
                             ex_IPE[0] ? {2'b0,`ECODE_IPE} : 8'b0;
     ooo_disp_info = address_fault && !has_int ? pc[0] : 0;
 end
+`ifndef SCHOOL_WIDE
 assign ooo_dispatch_store = word_store[0];
 assign unsupported_valid = packet_count != 0 && !dispatch_supported;
 assign unsupported_pc = pc[0];
@@ -693,8 +728,162 @@ always @* begin
     ooo_dispatch[1] = '0;
     ooo_dispatch[2] = '0;
 end
+`endif
+
+`ifdef SCHOOL_WIDE
+wire [31:0] wide_pc[0:2], wide_inst[0:2];
+wire [4:0] wide_src0[0:2], wide_src1[0:2], wide_dst[0:2];
+wire [31:0] wide_target[0:2], wide_prediction[0:2];
+wire [EXE_PAYLOAD_W-1:0] wide_payload[0:2];
+wire [2:0] wide_compare[0:2];
+wire [1:0] wide_kind[0:2], wide_register_operands[0:2];
+wire [2:0] wide_simple, wide_load, wide_store, wide_branch, wide_fault, wide_write;
+wire [2:0] wide_use0, wide_use1, wide_br_use0, wide_br_use1;
+wire [2:0] wide_ade, wide_refill, wide_pif, wide_ppi, wide_ine, wide_ipe, wide_pred_taken;
+wire [7:0] wide_ghr[0:2];
+wire [2:0] wide_btb_hit;
+wire [2:0] wide_supported;
+wire [2:0] wide_false_hit;
+reg [1:0] wide_offer;
+reg wide_prefix, wide_memory_seen;
+reg wide_selected_store;
+assign ooo_dispatch_count=wide_offer;
+assign ooo_dispatch_store=wide_selected_store;
+assign unsupported_valid=packet_count!=0 && !wide_supported[0];
+assign unsupported_pc=wide_pc[0];
+assign unsupported_inst=wide_inst[0];
+generate for(genvar d=0; d<3; d=d+1) begin: wide_decode
+    wire present;
+    wire [31:0] btb_target, ras_target;
+    wire ras_hit, query_direction;
+    wire [1:0] query_kind;
+    wire imm_register;
+    assign {present,wide_pc[d],wide_inst[d],wide_src0[d],wide_src1[d],
+        wide_ade[d],wide_refill[d],wide_pif[d],wide_ppi[d],
+        wide_btb_hit[d],btb_target,ras_hit,ras_target,query_kind,query_direction,wide_ghr[d]}=wide_packet[d];
+    inst_to_alu_resource #(.outbus_width(EXE_PAYLOAD_W+1)) u_inst_to_alu(
+        .pc(wide_pc[d]),.inst(wide_inst[d]),.slot_valid(packet_count>d && present),
+        .ex_ADEF(wide_ade[d]),.ex_tlb_reload0(wide_refill[d]),
+        .ex_tlb_preif_unvalid(wide_pif[d]),.ex_tlb_plv0(wide_ppi[d]),
+        .btb_query_hit(wide_btb_hit[d]),.btb_query_target(btb_target),
+        .ras_query_hit(ras_hit),.ras_query_target(ras_target),
+        .query_type(query_kind),.query_taken(query_direction),
+        .rf_rdata1(32'b0),.rf_rdata2(32'b0),.br_rdata1(32'b0),.br_rdata2(32'b0),
+        .csr_CRMD_PLV(csr_CRMD_PLV),.has_int(d==0 && has_int),
+        .simple_integer(wide_simple[d]),.word_load(wide_load[d]),.word_store(wide_store[d]),
+        .school_branch(wide_branch[d]),.school_compare(wide_compare[d]),
+        .school_target(wide_target[d]),.school_prediction(wide_prediction[d]),
+        .br_use_rj(wide_br_use0[d]),.br_use_rk(wide_br_use1[d]),
+        .ID_need_alu1_rj(wide_use0[d]),.ID_need_src2_withST(wide_use1[d]),.ID_need_alu2_rk(imm_register),
+        .exe_payload(wide_payload[d]),.rf_dest(wide_dst[d]),.rf_gr_we(wide_write[d]),
+        .br_type(wide_kind[d]),.pred_taken(wide_pred_taken[d]),.ex_INE(wide_ine[d]),.ex_IPE(wide_ipe[d]));
+    assign wide_register_operands[d]={imm_register,wide_use0[d]};
+    assign wide_fault[d]=wide_ade[d] || wide_refill[d] || wide_pif[d] || wide_ppi[d] ||
+                         wide_ine[d] || wide_ipe[d] || (d==0 && has_int);
+    assign wide_supported[d]=wide_simple[d] || wide_load[d] || wide_store[d] || wide_branch[d] || wide_fault[d];
+    assign wide_false_hit[d]=!wide_branch[d] && !wide_fault[d] && wide_prediction[d]!=wide_pc[d]+32'd4;
+    always @* begin
+        ooo_wide_control[d]='0;
+        ooo_wide_control[d].is_branch=wide_branch[d];
+        ooo_wide_control[d].cmp=wide_compare[d];
+        ooo_wide_control[d].kind=wide_kind[d];
+        ooo_wide_control[d].target=wide_target[d];
+        ooo_wide_control[d].pred_next=wide_prediction[d];
+        ooo_wide_control[d].pred_taken=wide_pred_taken[d];
+        ooo_wide_control[d].pred_hit=wide_btb_hit[d];
+        ooo_wide_control[d].ghr=wide_ghr[d];
+        ooo_wide_control[d].fault=wide_fault[d];
+        ooo_wide_control[d].code=d==0 && has_int ? {2'b0,`ECODE_INT} :
+            wide_ade[d] ? {2'b0,`ECODE_ADE} : wide_pif[d] ? {2'b0,`ECODE_PIF} :
+            wide_ppi[d] ? {2'b0,`ECODE_PPI} : wide_refill[d] ? {2'b0,`ECODE_TLBR} :
+            wide_ine[d] ? {2'b0,`ECODE_INE} : wide_ipe[d] ? {2'b0,`ECODE_IPE} : 8'b0;
+        ooo_wide_control[d].info=!(d==0 && has_int) &&
+            (wide_ade[d] || wide_refill[d] || wide_pif[d] || wide_ppi[d]) ? wide_pc[d] : 0;
+        ooo_dispatch[d]='0;
+        ooo_dispatch[d].pc=wide_pc[d];
+        ooo_dispatch[d].is_branch=wide_branch[d];
+        ooo_dispatch[d].src_use=wide_fault[d] ? 0 : wide_branch[d] ?
+            {wide_br_use1[d],wide_br_use0[d]} : {wide_use1[d],wide_use0[d]};
+        ooo_dispatch[d].src0=wide_src0[d];
+        ooo_dispatch[d].src1=wide_src1[d];
+        ooo_dispatch[d].dst_write=wide_write[d] && !wide_fault[d];
+        ooo_dispatch[d].dst=wide_dst[d];
+        ooo_dispatch[d].needs_lsq=wide_load[d] || wide_store[d];
+    end
+end endgenerate
+always @* begin
+    wide_offer=0; wide_prefix=resetn && !ID_need_cancel && !ooo_fault_halted;
+    wide_memory_seen=0; wide_selected_store=0;
+    for(integer d=0; d<3; d=d+1) begin
+        if(d<int'(packet_count) && wide_prefix) begin
+            if(!wide_supported[d] || (wide_memory_seen && (wide_load[d] || wide_store[d]))) wide_prefix=0;
+            else begin
+                wide_offer=wide_offer+1'b1;
+                if(wide_load[d] || wide_store[d]) wide_memory_seen=1;
+                if(d<int'(ooo_dispatch_take) && wide_store[d]) wide_selected_store=1;
+                // The actual ROB prefix may be shorter; no younger word is
+                // allocated beyond a false prediction or fault boundary.
+                if(wide_false_hit[d] || wide_fault[d]) wide_prefix=0;
+            end
+        end
+    end
+end
+reg [3:0] wide_free_row[0:2];
+reg [15:0] wide_reserved;
+reg wide_found;
+always @* begin
+    wide_reserved=iq_valid;
+    for(integer d=0; d<3; d=d+1) begin
+        wide_free_row[d]=0; wide_found=0;
+        for(integer q=0; q<16; q=q+1) if(!wide_reserved[q] && !wide_found) begin
+            wide_free_row[d]=q[3:0]; wide_found=1;
+        end
+        if(wide_found) wide_reserved[wide_free_row[d]]=1;
+    end
+end
+`endif
 
 reg [15:0] iq_valid, iq_is_load, iq_is_store;
+`ifdef SCHOOL_WIDE
+reg [15:0] iq_simple;
+wire [4:0] selection[0:2];
+wire [9:0] select_tree[0:2][0:30];
+wire [4:0] iq_age[0:15];
+generate for(genvar q=0; q<16; q=q+1) begin: age_tags
+    assign iq_age[q] = iq_identity[q].rob - ooo_head_rob;
+end
+for(genvar p=0; p<3; p=p+1) begin: issue_tournament
+    for(genvar q=0; q<16; q=q+1) begin: leaves
+        wire allowed = p==0 ?
+            ((!iq_is_load[q] || (ooo_load_can_start && iq_rob[q]==ooo_oldest_load_rob)) &&
+             (!iq_is_store[q] || ooo_store_can_start)) : iq_simple[q];
+        wire distinct;
+        if(p==0) assign distinct=1'b1;
+        else if(p==1) assign distinct=!selection[0][4] || selection[0][3:0]!=q;
+        else assign distinct=(!selection[0][4] || selection[0][3:0]!=q) &&
+                             (!selection[1][4] || selection[1][3:0]!=q);
+        assign select_tree[p][q+15] = {iq_valid[q] && allowed && distinct &&
+            ooo_phys_ready[iq_identity[q].src0] && ooo_phys_ready[iq_identity[q].src1],iq_age[q],4'(q)};
+    end
+    for(genvar n=0; n<15; n=n+1) begin: compare_nodes
+        wire [9:0] a=select_tree[p][2*n+1], b=select_tree[p][2*n+2];
+        assign select_tree[p][n] = !a[9] ? b : !b[9] ? a :
+            a[8:4] <= b[8:4] ? a : b;
+    end
+    assign selection[p]={select_tree[p][0][9],select_tree[p][0][3:0]};
+end endgenerate
+always @* begin
+    for(integer f=0; f<2; f=f+1) begin
+        ooo_fast_pick_valid[f]=selection[f+1][4];
+        ooo_fast_pick_id[f]=iq_identity[selection[f+1][3:0]];
+        ooo_fast_op[f]=iq_control[selection[f+1][3:0]][178:160];
+        ooo_fast_a[f]=iq_register_operands[selection[f+1][3:0]][0] ?
+                     ooo_fast_src0[f] : iq_control[selection[f+1][3:0]][159:128];
+        ooo_fast_b[f]=iq_register_operands[selection[f+1][3:0]][1] ?
+                     ooo_fast_src1[f] : iq_control[selection[f+1][3:0]][127:96];
+    end
+end
+`endif
 reg [2:0] iq_lsq[0:15];
 allocation_t iq_identity[0:15];
 wire [4:0] iq_rob[0:15];
@@ -721,7 +910,9 @@ always @* begin
         if (!iq_valid[q]) begin
             if (ooo_iq_free == 0) free_row = q[3:0];
             ooo_iq_free = ooo_iq_free + 1'b1;
-        end else if (ooo_phys_ready[iq_identity[q].src0] &&
+        end
+`ifndef SCHOOL_WIDE
+        else if (ooo_phys_ready[iq_identity[q].src0] &&
                      ooo_phys_ready[iq_identity[q].src1] &&
                      (!iq_is_load[q] || (ooo_load_can_start && iq_rob[q] == ooo_oldest_load_rob)) &&
                      (!iq_is_store[q] || ooo_store_can_start) &&
@@ -730,7 +921,13 @@ always @* begin
             issue_row = q[3:0];
             oldest_age = rob_age(iq_rob[q],ooo_head_rob);
         end
+`endif
     end
+`ifdef SCHOOL_WIDE
+    ooo_pick_valid=selection[0][4];
+    issue_row=selection[0][3:0];
+    oldest_age=iq_age[selection[0][3:0]];
+`endif
 end
 always @* begin
     ooo_pick_load = ooo_pick_valid && iq_is_load[issue_row];
@@ -748,6 +945,22 @@ always @(posedge clk) begin
                 iq_valid[q] <= 0;
     end else begin
         if (ooo_start_fire) iq_valid[issue_row] <= 1'b0;
+`ifdef SCHOOL_WIDE
+        for(integer f=0; f<2; f=f+1)
+            if(ooo_fast_fire[f]) iq_valid[selection[f+1][3:0]]<=0;
+`endif
+`ifdef SCHOOL_WIDE
+        for(integer d=0; d<3; d=d+1) if(d<int'(ooo_dispatch_take)) begin
+            iq_valid[wide_free_row[d]]<=1;
+            iq_identity[wide_free_row[d]]<=ooo_allocation[d];
+            iq_is_load[wide_free_row[d]]<=wide_load[d];
+            iq_is_store[wide_free_row[d]]<=wide_store[d];
+            iq_lsq[wide_free_row[d]]<=ooo_lsq_tail;
+            iq_simple[wide_free_row[d]]<=wide_simple[d] && !wide_fault[d] && !wide_branch[d];
+            iq_control[wide_free_row[d]]<=wide_fault[d] ? {wide_pc[d],{(EXE_PAYLOAD_W-32){1'b0}}} : wide_payload[d];
+            iq_register_operands[wide_free_row[d]]<=wide_register_operands[d];
+        end
+`else
         if (packet_pop) begin
             iq_valid[free_row] <= 1'b1;
             iq_identity[free_row] <= ooo_allocation[0];
@@ -758,6 +971,7 @@ always @(posedge clk) begin
             iq_control[free_row] <= dispatch_fault ? {pc[0],{(EXE_PAYLOAD_W-32){1'b0}}} : exe_payload[0];
             iq_register_operands[free_row] <= {ID_need_alu2_rk[0], ID_need_alu1_rj[0]};
         end
+`endif
     end
 end
 
@@ -775,6 +989,28 @@ always @* begin
     end
 end
 assign issued_payload = operand_packet;
+`ifdef SCHOOL_WIDE
+// synthesis translate_off
+always @(posedge clk) if(resetn) begin
+    assert(packet_count<=8 && ooo_dispatch_take<=packet_count)
+        else $fatal(1,"WIDE_PACKET_CAPACITY");
+    if(IF_ID_valid && ID_can_accept_IF) begin
+        assert(ooo_if_count<=4 && packet_count-ooo_dispatch_take+ooo_if_count<=8)
+            else $fatal(1,"WIDE_PACKET_ACCEPT_CREDIT");
+        for(integer q=0; q<4; q=q+1) if(q<int'(ooo_if_count))
+            assert(ooo_if_packet[q][inbus_width-1]) else $fatal(1,"WIDE_PACKET_PREFIX");
+    end
+    for(integer d=0; d<3; d=d+1) if(d<int'(ooo_dispatch_take))
+        assert(!iq_valid[wide_free_row[d]]) else $fatal(1,"WIDE_IQ_ALLOC_OVERWRITE");
+    for(integer f=0; f<2; f=f+1) if(ooo_fast_fire[f]) begin
+        assert(ooo_fast_pick_valid[f] && iq_simple[selection[f+1][3:0]] && ooo_fast_op[f][18:12]==0)
+            else $fatal(1,"WIDE_SIMPLE_PORT_CLASS");
+        if(ooo_start_fire) assert(selection[f+1][3:0]!=issue_row) else $fatal(1,"WIDE_DUPLICATE_IQ_ISSUE");
+    end
+    if(&ooo_fast_fire) assert(selection[1][3:0]!=selection[2][3:0]) else $fatal(1,"WIDE_DUPLICATE_FAST_ISSUE");
+end
+// synthesis translate_on
+`endif
 `endif
 
 endmodule

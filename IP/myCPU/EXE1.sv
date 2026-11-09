@@ -1,10 +1,24 @@
 `include "csr_def.vh"
+`ifdef SCHOOL_WIDE
+import ooo_contract::*;
+`endif
 module exe1 #(
     parameter  inbus_width  = 32,
     parameter  outbus_width = 64,
     parameter  TLBNUM       = 16,
     parameter  ISSUE        = 2
 )(
+`ifdef SCHOOL_WIDE
+  input wire [1:0] ooo_fast_start,
+  output wire [1:0] ooo_fast_start_ready,
+  input allocation_t ooo_fast_pick_id[0:1],
+  input wire [18:0] ooo_fast_op[0:1],
+  input wire [31:0] ooo_fast_a[0:1], ooo_fast_b[0:1],
+  output reg [1:0] ooo_fast_result_valid,
+  output allocation_t ooo_fast_result_id[0:1],
+  output reg [31:0] ooo_fast_result[0:1],
+  input wire [1:0] ooo_fast_result_accept,
+`endif
 `ifdef SCHOOL_OOO
   input wire [2:0] ooo_compare,
   input wire [31:0] ooo_target,
@@ -73,6 +87,28 @@ module exe1 #(
   input  wire                      older_ex_for_exe1
 );
 
+`ifdef SCHOOL_WIDE
+// Each simple execution port has an elastic result register. Even a cancelled
+// instruction retains its token/result until the ROB acknowledges completion.
+generate for (genvar f=0; f<2; f=f+1) begin: simple_execution
+    wire [31:0] value;
+    assign ooo_fast_start_ready[f] = !ooo_fast_result_valid[f] || ooo_fast_result_accept[f];
+    alu u_alu(.clk(clk),.resetn(resetn),.EXE1_ex(1'b0),.ex_div_need_notice(1'b0),
+        .older_ex_for_exe1(1'b0),.EXE1_slot_valid(ooo_fast_start[f]),.EXE1_need_cancel(1'b0),
+        .alu_op({7'b0,ooo_fast_op[f][11:0]}),.alu_src1(ooo_fast_a[f]),.alu_src2(ooo_fast_b[f]),
+        .alu_result(value),.add_result(),.divide_ready_go());
+    always @(posedge clk) begin
+        if(!resetn) begin ooo_fast_result_valid[f]<=0; ooo_fast_result_id[f]<='0; ooo_fast_result[f]<=0; end
+        else if(ooo_fast_start_ready[f]) begin
+            ooo_fast_result_valid[f]<=ooo_fast_start[f];
+            if(ooo_fast_start[f]) begin
+                ooo_fast_result_id[f]<=ooo_fast_pick_id[f];
+                ooo_fast_result[f]<=value;
+            end
+        end
+    end
+end endgenerate
+`endif
 wire                     res_from_mem          [ISSUE - 1 : 0];
 wire                     mem_we                [ISSUE - 1 : 0];
 wire   [18:0]            alu_op                [ISSUE - 1 : 0];
