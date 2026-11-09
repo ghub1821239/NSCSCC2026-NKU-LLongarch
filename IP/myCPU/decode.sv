@@ -10,6 +10,7 @@ module decode #(
 `ifdef SCHOOL_WIDE
     input wire [inbus_width-1:0] ooo_if_packet[0:3],
     input wire [2:0] ooo_if_count,
+    input wire ooo_store_serialize, ooo_store_fetch_wait,
     output school_control_t ooo_wide_control[0:2],
     output logic [1:0] ooo_fast_pick_valid,
     output allocation_t ooo_fast_pick_id[0:1],
@@ -812,7 +813,7 @@ generate for(genvar d=0; d<3; d=d+1) begin: wide_decode
     end
 end endgenerate
 always @* begin
-    wide_offer=0; wide_prefix=resetn && !ID_need_cancel && !ooo_fault_halted;
+    wide_offer=0; wide_prefix=resetn && !ID_need_cancel && !ooo_fault_halted && !ooo_store_fetch_wait;
     wide_memory_seen=0; wide_selected_store=0;
     for(integer d=0; d<3; d=d+1) begin
         if(d<int'(packet_count) && wide_prefix) begin
@@ -824,6 +825,9 @@ always @* begin
                 // The actual ROB prefix may be shorter; no younger word is
                 // allocated beyond a false prediction or fault boundary.
                 if(wide_false_hit[d] || wide_fault[d]) wide_prefix=0;
+                // Uncached instruction memory observes a Store only after its
+                // real response. Do not allocate any younger stale word.
+                if(ooo_store_serialize && wide_store[d]) wide_prefix=0;
             end
         end
     end
@@ -992,6 +996,11 @@ assign issued_payload = operand_packet;
 `ifdef SCHOOL_WIDE
 // synthesis translate_off
 always @(posedge clk) if(resetn) begin
+    if(ooo_store_fetch_wait) assert(ooo_dispatch_take==0)
+        else $fatal(1,"STORE_FETCH_YOUNGER_DISPATCH");
+    for(integer d=0; d<3; d=d+1)
+        if(ooo_store_serialize && d<int'(ooo_dispatch_take) && wide_store[d])
+            assert(int'(ooo_dispatch_take)==d+1) else $fatal(1,"STORE_FETCH_PREFIX");
     assert(packet_count<=8 && ooo_dispatch_take<=packet_count)
         else $fatal(1,"WIDE_PACKET_CAPACITY");
     if(IF_ID_valid && ID_can_accept_IF) begin

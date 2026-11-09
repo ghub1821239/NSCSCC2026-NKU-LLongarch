@@ -219,6 +219,14 @@ function automatic logic keep_row(input logic [4:0] rob, head, boundary, input l
 endfunction
 wire ooo_head_fault = ooo_recovery_accept && ooo_recovery_event.exception;
 `ifdef SCHOOL_WIDE
+// The uncached teaching profile has no instruction-cache invalidation protocol.
+// Serialize its Store boundaries before any younger instruction is renamed,
+// then refetch after the committed write has actually responded. The cached
+// RAM profile keeps its existing behavior; this is not I-cache coherence.
+reg ooo_store_fetch_wait, ooo_store_fetch_retired;
+reg [4:0] ooo_store_fetch_rob;
+reg [31:0] ooo_store_fetch_pc;
+wire ooo_store_fetch_begin, ooo_store_fetch_resume;
 reg ooo_false_hit_fire;
 reg [31:0] ooo_false_hit_next;
 always @* begin
@@ -230,6 +238,8 @@ always @* begin
     end
 end
 `else
+wire ooo_store_fetch_resume = 1'b0;
+wire [31:0] ooo_store_fetch_pc = 32'd0;
 wire ooo_false_hit_fire = ooo_dispatch_take != 0 && !ooo_dispatch_ctl.is_branch &&
                           !ooo_dispatch_ctl.fault && ooo_dispatch_ctl.pred_next != ooo_dispatch[0].pc + 32'd4;
 wire [31:0] ooo_false_hit_next = ooo_dispatch[0].pc + 32'd4;
@@ -383,6 +393,64 @@ wire store_rsp_fire = store_selected && data_sram_data_ok && (store_sent || stor
 wire store_credit = (fifo_count < 4) || store_rsp_fire;
 wire store_retire_ready = lsq_prepared[load_head] && lsq_permitted[load_head] && store_credit;
 wire store_push = load_retire && lsq_is_store[load_head];
+`ifdef SCHOOL_WIDE
+assign ooo_store_fetch_begin = !SCHOOL_RAM_PROFILE && load_allocate && ooo_dispatch_store;
+assign ooo_store_fetch_resume = !SCHOOL_RAM_PROFILE && ooo_store_fetch_wait &&
+                               ooo_store_fetch_retired && store_rsp_fire &&
+                               fifo_rows[fifo_head].rob==ooo_store_fetch_rob && !ooo_recovery_accept;
+always @(posedge clk) begin
+    if(!resetn) begin
+        ooo_store_fetch_wait<=0; ooo_store_fetch_retired<=0;
+        ooo_store_fetch_rob<=0; ooo_store_fetch_pc<=0;
+    end else if(ooo_recovery_accept) begin
+        // No younger instruction was dispatched beyond this Store. Any
+        // accepted recovery therefore cancels it or is its own head fault.
+        ooo_store_fetch_wait<=0; ooo_store_fetch_retired<=0;
+    end else begin
+        if(ooo_store_fetch_resume) begin
+            ooo_store_fetch_wait<=0; ooo_store_fetch_retired<=0;
+        end
+        if(ooo_store_fetch_begin) begin
+            ooo_store_fetch_wait<=1; ooo_store_fetch_retired<=0;
+            ooo_store_fetch_rob<=memory_allocation_rob;
+            for(integer d=0; d<3; d=d+1)
+                if(d<int'(ooo_dispatch_take) && ooo_dispatch[d].needs_lsq)
+                    ooo_store_fetch_pc<=ooo_dispatch[d].pc;
+        end
+        if(ooo_store_fetch_wait && store_push && lsq_store[load_head].rob==ooo_store_fetch_rob)
+            ooo_store_fetch_retired<=1;
+    end
+end
+// synthesis translate_off
+reg store_fetch_resume_previous;
+reg [31:0] store_fetch_target_previous;
+reg store_fetch_recovery_previous;
+always @(posedge clk) begin
+    if(!resetn) begin
+        store_fetch_resume_previous<=0; store_fetch_target_previous<=0;
+        store_fetch_recovery_previous<=0;
+    end else begin
+        if(ooo_store_fetch_begin)
+            assert(!ooo_store_fetch_wait && memory_allocation_rob==ooo_allocation[ooo_dispatch_take-1'b1].rob)
+                else $fatal(1,"STORE_FETCH_ALLOCATION_BOUNDARY");
+        if(ooo_store_fetch_wait) assert(ooo_dispatch_take==0)
+            else $fatal(1,"STORE_FETCH_WAIT_DISPATCH");
+        if(ooo_store_fetch_resume)
+            assert(ooo_store_fetch_retired && store_selected && store_rsp_fire && !ooo_recovery_accept &&
+                   fifo_rows[fifo_head].rob==ooo_store_fetch_rob && ooo_dispatch_take==0)
+                else $fatal(1,"STORE_FETCH_RESPONSE_IDENTITY");
+        if(store_fetch_resume_previous)
+            assert(br_taken && preIF_IF_ID_need_cancel && br_target==store_fetch_target_previous && ooo_dispatch_take==0)
+                else $fatal(1,"STORE_FETCH_CANCEL_WINDOW");
+        if(store_fetch_recovery_previous) assert(!ooo_store_fetch_wait)
+            else $fatal(1,"STORE_FETCH_RECOVERY_PRIORITY");
+        store_fetch_resume_previous<=ooo_store_fetch_resume;
+        store_fetch_target_previous<=ooo_store_fetch_pc+32'd4;
+        store_fetch_recovery_previous<=ooo_recovery_accept;
+    end
+end
+// synthesis translate_on
+`endif
 wire ooo_store_can_start = (store_state == STORE_IDLE);
 wire ooo_store_start = ooo_start_accept[0] && ooo_pick_store;
 wire store_prepare_fire = (store_state == STORE_ADDRESS) && ooo_exe2_store && EXE2_allow_in &&
@@ -1502,8 +1570,10 @@ always @(posedge clk) begin
     end
     else begin
         `ifdef SCHOOL_OOO
-        br_afterpred_taken_r <= (ooo_recovery_accept && !ooo_recovery_event.exception) || ooo_false_hit_fire;
+        br_afterpred_taken_r <= (ooo_recovery_accept && !ooo_recovery_event.exception) ||
+                               ooo_store_fetch_resume || ooo_false_hit_fire;
         br_afterpred_target_r <= ooo_recovery_accept ? branch_successor[ooo_recovery_event.rob] :
+                                 ooo_store_fetch_resume ? ooo_store_fetch_pc+32'd4 :
                                  ooo_false_hit_next;
 `else
         br_afterpred_taken_r  <= (flush || cacop_need_cancel) ? 1'b0
@@ -1905,6 +1975,7 @@ decode #(
     .ooo_src0_value(ooo_read_data[0]), .ooo_src1_value(ooo_read_data[1]),
 `ifdef SCHOOL_WIDE
     .ooo_if_packet(ooo_if_packet), .ooo_if_count(ooo_if_count), .ooo_wide_control(ooo_wide_control),
+    .ooo_store_serialize(!SCHOOL_RAM_PROFILE), .ooo_store_fetch_wait(ooo_store_fetch_wait),
     .ooo_fast_pick_valid(ooo_fast_pick_valid), .ooo_fast_pick_id(ooo_fast_pick_id),
     .ooo_fast_fire(ooo_start_accept[2:1]), .ooo_fast_src0(ooo_fast_src0), .ooo_fast_src1(ooo_fast_src1),
     .ooo_fast_op(ooo_fast_op), .ooo_fast_a(ooo_fast_a), .ooo_fast_b(ooo_fast_b),
