@@ -851,31 +851,66 @@ reg [15:0] iq_valid, iq_is_load, iq_is_store;
 `ifdef SCHOOL_WIDE
 reg [15:0] iq_simple;
 wire [4:0] selection[0:2];
-wire [9:0] select_tree[0:2][0:30];
 wire [4:0] iq_age[0:15];
+wire [15:0] issue_eligible, simple_eligible, oldest_any;
+wire [15:0] older_row[0:15];
+wire [15:0] simple_rank[0:2];
+wire [2:0] simple_count_tree[0:15][0:30];
+wire [15:0] rank_choice[0:3];
+wire [4:0] encode_tree[0:3][0:30];
+wire [4:0] ranked_pick[0:3];
+wire p0_uses_simple;
+// All three candidates are ranked in parallel. A ready simple row is also
+// eligible for P0; therefore P0 either removes simple rank zero, or leaves
+// the simple order intact. Port ready/accept deliberately does not rank rows.
 generate for(genvar q=0; q<16; q=q+1) begin: age_tags
     assign iq_age[q] = iq_identity[q].rob - ooo_head_rob;
+    wire sources_ready = ooo_phys_ready[iq_identity[q].src0] &&
+                         ooo_phys_ready[iq_identity[q].src1];
+    assign issue_eligible[q] = iq_valid[q] && sources_ready &&
+        (!iq_is_load[q] || (ooo_load_can_start && iq_rob[q]==ooo_oldest_load_rob)) &&
+        (!iq_is_store[q] || ooo_store_can_start);
+    assign simple_eligible[q] = iq_valid[q] && sources_ready && iq_simple[q];
+    for(genvar j=0; j<16; j=j+1) begin: row_order
+        // Share one comparison per pair. Equal ages favor the lower IQ row.
+        if(j==q) assign older_row[q][j] = 1'b0;
+        else if(j<q) assign older_row[q][j] = iq_age[j] <= iq_age[q];
+        else assign older_row[q][j] = !older_row[j][q];
+        wire older_simple = older_row[q][j] && simple_eligible[j];
+        assign simple_count_tree[q][j+15] = {1'b0,older_simple,!older_simple};
+    end
+    assign oldest_any[q] = issue_eligible[q] && !(|(older_row[q] & issue_eligible));
+    // Each node records exactly zero/one/two older simple rows. Counts above
+    // two map to 000. Four balanced levels replace a serial running count.
+    for(genvar n=0; n<15; n=n+1) begin: merge_counts
+        wire [2:0] a=simple_count_tree[q][2*n+1], b=simple_count_tree[q][2*n+2];
+        assign simple_count_tree[q][n][0] = a[0] && b[0];
+        assign simple_count_tree[q][n][1] = (a[1] && b[0]) || (a[0] && b[1]);
+        assign simple_count_tree[q][n][2] = (a[2] && b[0]) || (a[1] && b[1]) || (a[0] && b[2]);
+    end
+    for(genvar r=0; r<3; r=r+1) begin: rank_flags
+        assign simple_rank[r][q] = simple_eligible[q] && simple_count_tree[q][0][r];
+    end
 end
-for(genvar p=0; p<3; p=p+1) begin: issue_tournament
+assign rank_choice[0] = oldest_any;
+for(genvar r=0; r<3; r=r+1) begin: simple_choices
+    assign rank_choice[r+1] = simple_rank[r];
+end
+for(genvar p=0; p<4; p=p+1) begin: encode_choices
     for(genvar q=0; q<16; q=q+1) begin: leaves
-        wire allowed = p==0 ?
-            ((!iq_is_load[q] || (ooo_load_can_start && iq_rob[q]==ooo_oldest_load_rob)) &&
-             (!iq_is_store[q] || ooo_store_can_start)) : iq_simple[q];
-        wire distinct;
-        if(p==0) assign distinct=1'b1;
-        else if(p==1) assign distinct=!selection[0][4] || selection[0][3:0]!=q;
-        else assign distinct=(!selection[0][4] || selection[0][3:0]!=q) &&
-                             (!selection[1][4] || selection[1][3:0]!=q);
-        assign select_tree[p][q+15] = {iq_valid[q] && allowed && distinct &&
-            ooo_phys_ready[iq_identity[q].src0] && ooo_phys_ready[iq_identity[q].src1],iq_age[q],4'(q)};
+        assign encode_tree[p][q+15] = rank_choice[p][q] ? {1'b1,4'(q)} : 5'b0;
     end
-    for(genvar n=0; n<15; n=n+1) begin: compare_nodes
-        wire [9:0] a=select_tree[p][2*n+1], b=select_tree[p][2*n+2];
-        assign select_tree[p][n] = !a[9] ? b : !b[9] ? a :
-            a[8:4] <= b[8:4] ? a : b;
+    for(genvar n=0; n<15; n=n+1) begin: merge_rows
+        assign encode_tree[p][n] = encode_tree[p][2*n+1] | encode_tree[p][2*n+2];
     end
-    assign selection[p]={select_tree[p][0][9],select_tree[p][0][3:0]};
+    // The original tournament returned row 15 for an empty set. Keep even
+    // this invalid-row convention; only a valid accepted pick may execute.
+    assign ranked_pick[p] = encode_tree[p][0][4] ? encode_tree[p][0] : 5'b01111;
 end endgenerate
+assign p0_uses_simple = |(oldest_any & iq_simple);
+assign selection[0] = ranked_pick[0];
+assign selection[1] = p0_uses_simple ? ranked_pick[2] : ranked_pick[1];
+assign selection[2] = p0_uses_simple ? ranked_pick[3] : ranked_pick[2];
 always @* begin
     for(integer f=0; f<2; f=f+1) begin
         ooo_fast_pick_valid[f]=selection[f+1][4];
@@ -996,6 +1031,10 @@ assign issued_payload = operand_packet;
 `ifdef SCHOOL_WIDE
 // synthesis translate_off
 always @(posedge clk) if(resetn) begin
+    for(integer q=0; q<16; q=q+1) if(iq_valid[q]) begin
+        assert(!(iq_simple[q] && (iq_is_load[q] || iq_is_store[q])))
+            else $fatal(1,"WIDE_SIMPLE_MEMORY_CLASS");
+    end
     if(ooo_store_fetch_wait) assert(ooo_dispatch_take==0)
         else $fatal(1,"STORE_FETCH_YOUNGER_DISPATCH");
     for(integer d=0; d<3; d=d+1)
