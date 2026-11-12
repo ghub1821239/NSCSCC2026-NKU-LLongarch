@@ -246,15 +246,37 @@ wire [31:0] ooo_false_hit_next = ooo_dispatch[0].pc + 32'd4;
 `endif
 reg ooo_branch_request_valid;
 reg [4:0] ooo_branch_request_rob;
-always @* begin
-    ooo_branch_request_valid = 0;
-    ooo_branch_request_rob = 0;
-    for (integer age=0; age<32; age=age+1) begin
-        if (!ooo_branch_request_valid && branch_pending[5'(ooo_head_rob + age[4:0])]) begin
-            ooo_branch_request_valid = 1;
-            ooo_branch_request_rob = ooo_head_rob + age[4:0];
-        end
+// Circular oldest-first order is [head,31], then [0,head). Encode both
+// physical ranges with balanced splits instead of 32 rotated serial probes.
+function automatic [5:0] branch_first_pending(input logic [31:0] pending_bits);
+    logic [15:0] half_bits;
+    logic [7:0] quarter_bits;
+    logic [3:0] group_bits;
+    logic [1:0] pair_bits;
+    logic [4:0] row_index;
+    begin
+        row_index[4] = !(|pending_bits[15:0]);
+        half_bits = row_index[4] ? pending_bits[31:16] : pending_bits[15:0];
+        row_index[3] = !(|half_bits[7:0]);
+        quarter_bits = row_index[3] ? half_bits[15:8] : half_bits[7:0];
+        row_index[2] = !(|quarter_bits[3:0]);
+        group_bits = row_index[2] ? quarter_bits[7:4] : quarter_bits[3:0];
+        row_index[1] = !(|group_bits[1:0]);
+        pair_bits = row_index[1] ? group_bits[3:2] : group_bits[1:0];
+        row_index[0] = !pair_bits[0];
+        branch_first_pending = {(|pending_bits), row_index};
     end
+endfunction
+wire [31:0] branch_pending_from_head;
+generate for(genvar row=0; row<32; row=row+1) begin: branch_priority_range
+    assign branch_pending_from_head[row] = branch_pending[row] && (5'(row) >= ooo_head_rob);
+end endgenerate
+wire [5:0] branch_first_high = branch_first_pending(branch_pending_from_head);
+wire [5:0] branch_first_any = branch_first_pending(branch_pending);
+always @* begin
+    ooo_branch_request_valid = branch_first_any[5];
+    ooo_branch_request_rob = !branch_first_any[5] ? 5'd0 :
+                             branch_first_high[5] ? branch_first_high[4:0] : branch_first_any[4:0];
 end
 wire [31:0] branch_retire_block = branch_pending | ~branch_resolved;
 wire [4:0] ooo_source_ready, ooo_source_accept;
