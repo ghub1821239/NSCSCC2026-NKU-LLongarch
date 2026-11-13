@@ -749,7 +749,9 @@ reg [2:0] completion_cursor;
 reg [2:0] completion_source[0:2];
 reg [2:0] selected_valid, selected_park;
 reg [4:0] selected_ready, selected_accept;
-integer selected_count, candidate_source;
+// The count saturates at three; the largest pre-wrap source index is 7+4.
+reg [1:0] selected_count;
+reg [3:0] candidate_source;
 always @* begin
     selected_count=0; selected_valid=0; selected_park=0;
     selected_ready=0; selected_accept=0; candidate_source=0;
