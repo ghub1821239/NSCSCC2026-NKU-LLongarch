@@ -128,7 +128,8 @@ module rename_rob #(
         dispatch_take=0;
         available_phys=free_bits;
         rob_left=32-int'(rob_count); iq_left=int'(iq_free); lsq_left=int'(lsq_free);
-        prefix_open=normal_events; branch_allocated=0; phys_choice=-1; cp_choice=-1;
+        // Compute the candidate prefix before applying the recovery/state gate.
+        prefix_open=1'b1; branch_allocated=0; phys_choice=-1; cp_choice=-1;
         for(integer a=0;a<32;a=a+1) begin
             renamed_map[a]=rat[a]; checkpoint_snapshot[a]=rat[a];
         end
@@ -163,6 +164,18 @@ module rename_rob #(
                 end
             end
         end
+        // Only an accepted normal cycle exposes the computed prefix. The default
+        // also preserves the original inactive behavior for an unknown gate.
+        case (normal_events)
+            1'b1: begin end
+            default: begin
+                dispatch_take=0;
+                for(integer l=0;l<3;l=l+1) allocation[l]='0;
+                for(integer a=0;a<32;a=a+1) begin
+                    renamed_map[a]=rat[a]; checkpoint_snapshot[a]=rat[a];
+                end
+            end
+        endcase
     end
     logic commit_open, commit_branch_seen;
     integer ci;
