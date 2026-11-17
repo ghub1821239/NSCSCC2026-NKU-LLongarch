@@ -93,8 +93,10 @@ module exe1 #(
 generate for (genvar f=0; f<2; f=f+1) begin: simple_execution
     wire [31:0] value;
     assign ooo_fast_start_ready[f] = !ooo_fast_result_valid[f] || ooo_fast_result_accept[f];
+    // Precompute the simple ALU value before the late issue acceptance signal.
+    // Only start && ready captures it below; upper opcode bits disable mul/div.
     alu u_alu(.clk(clk),.resetn(resetn),.EXE1_ex(1'b0),.ex_div_need_notice(1'b0),
-        .older_ex_for_exe1(1'b0),.EXE1_slot_valid(ooo_fast_start[f]),.EXE1_need_cancel(1'b0),
+        .older_ex_for_exe1(1'b0),.EXE1_slot_valid(1'b1),.EXE1_need_cancel(1'b0),
         .alu_op({7'b0,ooo_fast_op[f][11:0]}),.alu_src1(ooo_fast_a[f]),.alu_src2(ooo_fast_b[f]),
         .alu_result(value),.add_result(),.divide_ready_go());
     always @(posedge clk) begin
