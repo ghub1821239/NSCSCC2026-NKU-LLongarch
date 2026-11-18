@@ -133,7 +133,11 @@ assign  preIF1_preIF2_valid = preIF1_valid & preIF1_ready_go;
 assign  preIF2_IF_valid     = preIF2_valid & preIF2_ready_go;
 assign  IF_ID_valid         = IF_valid & IF_ready_go;
 `ifdef SCHOOL_OOO
+`ifdef SCHOOL_WIDE
+assign ID_EXE1_valid = ooo_issue_valid[0];
+`else
 assign ID_EXE1_valid = ooo_pick_valid && ooo_start_ready[0];
+`endif
 `else
 assign  ID_EXE1_valid       = ID_valid & ID_ready_go;
 `endif
@@ -288,6 +292,11 @@ wire [2:0] ooo_start_valid_bus;
 `ifdef SCHOOL_WIDE
 wire [1:0] ooo_fast_pick_valid, ooo_fast_result_valid, ooo_fast_start_ready;
 allocation_t ooo_fast_pick_id[0:1], ooo_fast_result_id[0:1];
+wire [2:0] ooo_issue_ready, ooo_issue_valid;
+wire [2:0] ooo_execute_ready = {ooo_fast_start_ready,EXE1_allow_in};
+wire [2:0] ooo_execute_fire = ooo_issue_valid & ooo_execute_ready;
+allocation_t ooo_issue_id[0:2];
+allocation_t ooo_fast_execute_id[0:1];
 wire [18:0] ooo_fast_op[0:1];
 wire [31:0] ooo_fast_a[0:1], ooo_fast_b[0:1], ooo_fast_result[0:1];
 wire [31:0] ooo_fast_src0[0:1], ooo_fast_src1[0:1];
@@ -678,17 +687,24 @@ always @(posedge clk) begin
 end
 
 assign ooo_start_rob[0] = ooo_pick_id.rob;
+`ifdef SCHOOL_WIDE
+assign ooo_read_addr[0] = ooo_issue_id[0].src0;
+assign ooo_read_addr[1] = ooo_issue_id[0].src1;
+assign ooo_start_valid_bus[0] = ooo_pick_valid && ooo_issue_ready[0];
+`else
 assign ooo_read_addr[0] = ooo_pick_id.src0;
 assign ooo_read_addr[1] = ooo_pick_id.src1;
 assign ooo_start_valid_bus[0] = ooo_pick_valid && EXE1_allow_in;
+`endif
 `ifdef SCHOOL_WIDE
 generate for (genvar f=0; f<2; f=f+1) begin: fast_identity_ports
     assign ooo_start_rob[f+1] = ooo_fast_pick_id[f].rob;
-    assign ooo_read_addr[2*f+2] = ooo_fast_pick_id[f].src0;
-    assign ooo_read_addr[2*f+3] = ooo_fast_pick_id[f].src1;
+    assign ooo_fast_execute_id[f] = ooo_issue_id[f+1];
+    assign ooo_read_addr[2*f+2] = ooo_issue_id[f+1].src0;
+    assign ooo_read_addr[2*f+3] = ooo_issue_id[f+1].src1;
     assign ooo_fast_src0[f] = ooo_read_data[2*f+2];
     assign ooo_fast_src1[f] = ooo_read_data[2*f+3];
-    assign ooo_start_valid_bus[f+1] = ooo_fast_pick_valid[f] && ooo_fast_start_ready[f];
+    assign ooo_start_valid_bus[f+1] = ooo_fast_pick_valid[f] && ooo_issue_ready[f+1];
 end endgenerate
 generate for (genvar c=0; c<3; c=c+1) begin: retirement_value_ports
     assign ooo_retire_value[c] = ooo_commit[c].dst_valid ? ooo_result_value[ooo_commit[c].rob] : 0;
@@ -822,7 +838,11 @@ always @(posedge clk) begin
         tag_mem <= '0;
         tag_wb <= '0;
     end else begin
+`ifdef SCHOOL_WIDE
+        if (EXE1_allow_in) tag_exe1 <= ooo_issue_valid[0] ? ooo_issue_id[0] : '0;
+`else
         if (EXE1_allow_in) tag_exe1 <= ooo_start_accept[0] ? ooo_pick_id : '0;
+`endif
         if (EXE2_allow_in) tag_exe2 <= EXE1_EXE2_valid ? tag_exe1 : '0;
         if (MEM_allow_in)  tag_mem <= EXE2_MEM_valid ? tag_exe2 : '0;
         if (WB_allow_in)   tag_wb <= MEM_WB_valid ? tag_mem : '0;
@@ -2002,6 +2022,8 @@ decode #(
     .ooo_store_serialize(!SCHOOL_RAM_PROFILE), .ooo_store_fetch_wait(ooo_store_fetch_wait),
     .ooo_fast_pick_valid(ooo_fast_pick_valid), .ooo_fast_pick_id(ooo_fast_pick_id),
     .ooo_fast_fire(ooo_start_accept[2:1]), .ooo_fast_src0(ooo_fast_src0), .ooo_fast_src1(ooo_fast_src1),
+    .ooo_execute_ready(ooo_execute_ready), .ooo_issue_ready(ooo_issue_ready),
+    .ooo_issue_valid(ooo_issue_valid), .ooo_issue_id(ooo_issue_id),
     .ooo_fast_op(ooo_fast_op), .ooo_fast_a(ooo_fast_a), .ooo_fast_b(ooo_fast_b),
 `endif
 `endif
@@ -2087,8 +2109,8 @@ exe1 #(
 )u_exe1(
 `ifdef SCHOOL_OOO
 `ifdef SCHOOL_WIDE
-    .ooo_fast_start(ooo_start_accept[2:1]), .ooo_fast_start_ready(ooo_fast_start_ready),
-    .ooo_fast_pick_id(ooo_fast_pick_id), .ooo_fast_op(ooo_fast_op), .ooo_fast_a(ooo_fast_a), .ooo_fast_b(ooo_fast_b),
+    .ooo_fast_start(ooo_issue_valid[2:1]), .ooo_fast_start_ready(ooo_fast_start_ready),
+    .ooo_fast_pick_id(ooo_fast_execute_id), .ooo_fast_op(ooo_fast_op), .ooo_fast_a(ooo_fast_a), .ooo_fast_b(ooo_fast_b),
     .ooo_fast_result_valid(ooo_fast_result_valid), .ooo_fast_result_id(ooo_fast_result_id),
     .ooo_fast_result(ooo_fast_result), .ooo_fast_result_accept(ooo_source_accept[4:3]),
 `endif

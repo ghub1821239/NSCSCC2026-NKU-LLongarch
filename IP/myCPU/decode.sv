@@ -15,6 +15,10 @@ module decode #(
     output logic [1:0] ooo_fast_pick_valid,
     output allocation_t ooo_fast_pick_id[0:1],
     input wire [1:0] ooo_fast_fire,
+    input wire [2:0] ooo_execute_ready,
+    output wire [2:0] ooo_issue_ready,
+    output reg [2:0] ooo_issue_valid,
+    output allocation_t ooo_issue_id[0:2],
     input wire [31:0] ooo_fast_src0[0:1], ooo_fast_src1[0:1],
     output logic [18:0] ooo_fast_op[0:1],
     output logic [31:0] ooo_fast_a[0:1], ooo_fast_b[0:1],
@@ -915,11 +919,11 @@ always @* begin
     for(integer f=0; f<2; f=f+1) begin
         ooo_fast_pick_valid[f]=selection[f+1][4];
         ooo_fast_pick_id[f]=iq_identity[selection[f+1][3:0]];
-        ooo_fast_op[f]=iq_control[selection[f+1][3:0]][178:160];
-        ooo_fast_a[f]=iq_register_operands[selection[f+1][3:0]][0] ?
-                     ooo_fast_src0[f] : iq_control[selection[f+1][3:0]][159:128];
-        ooo_fast_b[f]=iq_register_operands[selection[f+1][3:0]][1] ?
-                     ooo_fast_src1[f] : iq_control[selection[f+1][3:0]][127:96];
+        ooo_fast_op[f]=issue_control[f+1][178:160];
+        ooo_fast_a[f]=issue_register_operands[f+1][0] ?
+                     ooo_fast_src0[f] : issue_control[f+1][159:128];
+        ooo_fast_b[f]=issue_register_operands[f+1][1] ?
+                     ooo_fast_src1[f] : issue_control[f+1][127:96];
     end
 end
 `endif
@@ -928,6 +932,31 @@ allocation_t iq_identity[0:15];
 wire [4:0] iq_rob[0:15];
 reg [EXE_PAYLOAD_W-1:0] iq_control[0:15];
 reg [1:0] iq_register_operands[0:15];
+
+`ifdef SCHOOL_WIDE
+// IQ acceptance owns the ROB token before any PRF read. Accepted operations
+// drain through this stage even after recovery; the ROB rejects cancelled
+// writes and cannot reuse their identities until the tokens have completed.
+reg [EXE_PAYLOAD_W-1:0] issue_control[0:2];
+reg [1:0] issue_register_operands[0:2];
+wire [2:0] issue_capture = {ooo_fast_fire,ooo_start_fire};
+generate for(genvar p=0; p<3; p=p+1) begin: issue_pipeline
+    assign ooo_issue_ready[p] = !ooo_issue_valid[p] || ooo_execute_ready[p];
+    always @(posedge clk) begin
+        if(!resetn) begin
+            ooo_issue_valid[p] <= 0;
+            ooo_issue_id[p] <= '0;
+        end else if(ooo_issue_ready[p]) begin
+            ooo_issue_valid[p] <= issue_capture[p];
+            if(issue_capture[p]) begin
+                ooo_issue_id[p] <= iq_identity[selection[p][3:0]];
+                issue_control[p] <= iq_control[selection[p][3:0]];
+                issue_register_operands[p] <= iq_register_operands[selection[p][3:0]];
+            end
+        end
+    end
+end endgenerate
+`endif
 genvar row;
 generate for(row=0;row<16;row=row+1) begin: iq_tags
     assign iq_rob[row] = iq_identity[row].rob;
@@ -1019,6 +1048,15 @@ end
 reg [outbus_width-1:0] operand_packet;
 always @* begin
     operand_packet = '0;
+`ifdef SCHOOL_WIDE
+    if (ooo_issue_valid[0]) begin
+        operand_packet = {1'b1, issue_control[0]};
+        operand_packet[210:179] = ooo_src1_value;
+        operand_packet[56:25]   = ooo_src0_value;
+        if (issue_register_operands[0][0]) operand_packet[159:128] = ooo_src0_value;
+        if (issue_register_operands[0][1]) operand_packet[127:96] = ooo_src1_value;
+    end
+`else
     if (ooo_pick_valid) begin
         operand_packet = {1'b1, iq_control[issue_row]};
         operand_packet[210:179] = ooo_src1_value;
@@ -1026,6 +1064,7 @@ always @* begin
         if (iq_register_operands[issue_row][0]) operand_packet[159:128] = ooo_src0_value;
         if (iq_register_operands[issue_row][1]) operand_packet[127:96] = ooo_src1_value;
     end
+`endif
 end
 assign issued_payload = operand_packet;
 `ifdef SCHOOL_WIDE
@@ -1051,11 +1090,13 @@ always @(posedge clk) if(resetn) begin
     for(integer d=0; d<3; d=d+1) if(d<int'(ooo_dispatch_take))
         assert(!iq_valid[wide_free_row[d]]) else $fatal(1,"WIDE_IQ_ALLOC_OVERWRITE");
     for(integer f=0; f<2; f=f+1) if(ooo_fast_fire[f]) begin
-        assert(ooo_fast_pick_valid[f] && iq_simple[selection[f+1][3:0]] && ooo_fast_op[f][18:12]==0)
+        assert(ooo_fast_pick_valid[f] && iq_simple[selection[f+1][3:0]] && iq_control[selection[f+1][3:0]][178:172]==0)
             else $fatal(1,"WIDE_SIMPLE_PORT_CLASS");
         if(ooo_start_fire) assert(selection[f+1][3:0]!=issue_row) else $fatal(1,"WIDE_DUPLICATE_IQ_ISSUE");
     end
     if(&ooo_fast_fire) assert(selection[1][3:0]!=selection[2][3:0]) else $fatal(1,"WIDE_DUPLICATE_FAST_ISSUE");
+    assert((issue_capture & ~ooo_issue_ready)==0)
+        else $fatal(1,"WIDE_ISSUE_PIPE_OVERWRITE");
 end
 // synthesis translate_on
 `endif
