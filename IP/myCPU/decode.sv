@@ -864,9 +864,9 @@ wire [15:0] rank_choice[0:3];
 wire [4:0] encode_tree[0:3][0:30];
 wire [4:0] ranked_pick[0:3];
 wire p0_uses_simple;
-// All three candidates are ranked in parallel. A ready simple row is also
-// eligible for P0; therefore P0 either removes simple rank zero, or leaves
-// the simple order intact. Port ready/accept deliberately does not rank rows.
+// Preserve the original candidate set while favoring fast ports for the
+// oldest ready simple instructions. P0 takes the third simple only when the
+// oldest eligible row is simple. Keep downstream ready/accept out of ranking.
 generate for(genvar q=0; q<16; q=q+1) begin: age_tags
     assign iq_age[q] = iq_identity[q].rob - ooo_head_rob;
     wire sources_ready = ooo_phys_ready[iq_identity[q].src0] &&
@@ -912,9 +912,9 @@ for(genvar p=0; p<4; p=p+1) begin: encode_choices
     assign ranked_pick[p] = encode_tree[p][0][4] ? encode_tree[p][0] : 5'b01111;
 end endgenerate
 assign p0_uses_simple = |(oldest_any & iq_simple);
-assign selection[0] = ranked_pick[0];
-assign selection[1] = p0_uses_simple ? ranked_pick[2] : ranked_pick[1];
-assign selection[2] = p0_uses_simple ? ranked_pick[3] : ranked_pick[2];
+assign selection[0] = p0_uses_simple ? ranked_pick[3] : ranked_pick[0];
+assign selection[1] = ranked_pick[1];
+assign selection[2] = ranked_pick[2];
 always @* begin
     for(integer f=0; f<2; f=f+1) begin
         ooo_fast_pick_valid[f]=selection[f+1][4];
