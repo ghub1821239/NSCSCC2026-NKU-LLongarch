@@ -52,16 +52,31 @@ reg [2:0]               main_state;
 reg                     wb_state;
 
 // 最近最少使用
-reg                     LRU               [`GROUP_NUM-1:0];
-// 伪随机替换
-// reg [22:0] LFSR;
-
-// 脏位表
-reg                     dirty_way0        [`GROUP_NUM-1:0];
-reg                     dirty_way1        [`GROUP_NUM-1:0];
+// 最近最少使用与脏位表（采用无复位分布式 LUTRAM，消除 3072-FF 扇出瓶颈并减少 ~9K LUT）
+(* ram_style = "distributed" *) reg LRU        [0:`GROUP_NUM-1];
+(* ram_style = "distributed" *) reg dirty_way0 [0:`GROUP_NUM-1];
+(* ram_style = "distributed" *) reg dirty_way1 [0:`GROUP_NUM-1];
+// synthesis translate_off
+initial begin : init_dcache_meta
+    integer mi;
+    for (mi = 0; mi < `GROUP_NUM; mi = mi + 1) begin
+        LRU[mi]        = 1'b0;
+        dirty_way0[mi] = 1'b0;
+        dirty_way1[mi] = 1'b0;
+    end
+end
+// synthesis translate_on
 // 把当前 LOOKUP 的这个index的脏位锁存，用于在 MISS 的时候判断写回
 reg                     dirty_way0_r;
 reg                     dirty_way1_r;
+// 1 拍延迟写口寄存器（用于切断 tagv BRAM -> LUTRAM WE 路径并支持同组脏位旁路）
+reg                     dc_lru_we_r;
+reg  [`INDEX_WIDTH-1:0] dc_lru_waddr_r;
+reg                     dc_lru_wdata_r;
+reg                     dc_d0_we_r;
+reg                     dc_d1_we_r;
+reg  [`INDEX_WIDTH-1:0] dc_d_waddr_r;
+reg                     dc_d_wdata_r;
 
 //Request Buffer：锁存当前进入LOOKUP的请求
 reg                     req_valid_r;
@@ -394,14 +409,25 @@ assign  way1_v                 = tagv_way1_r[0];
 assign  way0_d                 = dirty_way0_r;
 assign  way1_d                 = dirty_way1_r;
 
-assign  way0_word              = (req_offset_r[3:2] == 2'b00) ? data_way0_bank0_r :
-                                 (req_offset_r[3:2] == 2'b01) ? data_way0_bank1_r :
-                                 (req_offset_r[3:2] == 2'b10) ? data_way0_bank2_r :
-                                                                data_way0_bank3_r;
-assign  way1_word              = (req_offset_r[3:2] == 2'b00) ? data_way1_bank0_r :
-                                 (req_offset_r[3:2] == 2'b01) ? data_way1_bank1_r :
-                                 (req_offset_r[3:2] == 2'b10) ? data_way1_bank2_r :
-                                                                data_way1_bank3_r;
+// Write Buffer -> LOOKUP 同拍旁路（当写命中流水接收下一条请求时，若恰好命中同路同组同 Bank 则直接旁路新字）
+wire        wb_byp_en     = wb_write && !cacop_this_cache_r && (req_index_r == wb_index_r);
+wire [31:0] eff_w0_b0     = (wb_byp_en && !wb_way_r && (wb_bank_r == 2'd0)) ? wb_wdata_r : data_way0_bank0_r;
+wire [31:0] eff_w0_b1     = (wb_byp_en && !wb_way_r && (wb_bank_r == 2'd1)) ? wb_wdata_r : data_way0_bank1_r;
+wire [31:0] eff_w0_b2     = (wb_byp_en && !wb_way_r && (wb_bank_r == 2'd2)) ? wb_wdata_r : data_way0_bank2_r;
+wire [31:0] eff_w0_b3     = (wb_byp_en && !wb_way_r && (wb_bank_r == 2'd3)) ? wb_wdata_r : data_way0_bank3_r;
+wire [31:0] eff_w1_b0     = (wb_byp_en &&  wb_way_r && (wb_bank_r == 2'd0)) ? wb_wdata_r : data_way1_bank0_r;
+wire [31:0] eff_w1_b1     = (wb_byp_en &&  wb_way_r && (wb_bank_r == 2'd1)) ? wb_wdata_r : data_way1_bank1_r;
+wire [31:0] eff_w1_b2     = (wb_byp_en &&  wb_way_r && (wb_bank_r == 2'd2)) ? wb_wdata_r : data_way1_bank2_r;
+wire [31:0] eff_w1_b3     = (wb_byp_en &&  wb_way_r && (wb_bank_r == 2'd3)) ? wb_wdata_r : data_way1_bank3_r;
+
+assign  way0_word              = (req_offset_r[3:2] == 2'b00) ? eff_w0_b0 :
+                                 (req_offset_r[3:2] == 2'b01) ? eff_w0_b1 :
+                                 (req_offset_r[3:2] == 2'b10) ? eff_w0_b2 :
+                                                                eff_w0_b3;
+assign  way1_word              = (req_offset_r[3:2] == 2'b00) ? eff_w1_b0 :
+                                 (req_offset_r[3:2] == 2'b01) ? eff_w1_b1 :
+                                 (req_offset_r[3:2] == 2'b10) ? eff_w1_b2 :
+                                                                eff_w1_b3;
 
 assign  way0_hit               = req_valid_r && way0_v && (way0_tag == req_tag_r);
 assign  way1_hit               = req_valid_r && way1_v && (way1_tag == req_tag_r);
@@ -513,19 +539,18 @@ assign  wb_write               = (wb_state == `WB_WRITE);
 wire    is_icache              = (code2_0 == 3'b000);
 wire    is_dcache              = (code2_0 == 3'b001);
 
-// I$：LOOKUP 读命中即可流水
-// D$：同样允许读命中流水；uncache/cacop 不进这条
-wire    lookup_read_pipe       = (is_icache | is_dcache) &&
+// I$/D$：LOOKUP 读命中与写命中均允许在 wb_idle 时无缝流水接收下一条请求
+wire    lookup_hit_pipe        = (is_icache | is_dcache) &&
                                  (main_state == `MAIN_LOOKUP) &&
-                                 lookup_read_hit &&
+                                 (lookup_read_hit || lookup_write_hit) &&
                                  !cacop_this_cache_r &&
                                  !(is_dcache && uncache_valid_r);
 
-wire    wb_idle                = !wb_valid_r && (wb_state == `WB_IDLE);
+wire    wb_idle                = (wb_state == `WB_IDLE);
 wire    accept_this            = wb_idle && !cacop_this_cache;
 
 assign  can_accept_req         = ((main_state == `MAIN_IDLE) && wb_idle) ||
-                                 (lookup_read_pipe && accept_this);
+                                 (lookup_hit_pipe && accept_this);
 
 assign  addr_ok                = can_accept_req;
 //----------------------------- LOOKUP/REPLACE/REFILL 组合逻辑结束 --------------------------
@@ -571,12 +596,7 @@ always @(posedge clk or negedge resetn) begin
         cache_code_r             <= 5'b0;
         hit_response_enable_r    <= 1'b0;
 
-        // 这里只清元数据，不整片清零 Data RAM，避免破坏 BRAM 推断风格。
-        for (i = 0; i < `GROUP_NUM; i = i + 1) begin
-            dirty_way0[i]            <= 1'b0;
-            dirty_way1[i]            <= 1'b0;
-            LRU[i]                   <= 1'b0;
-        end
+        // LRU/dirty 已改为无复位分布式 LUTRAM，此处不再对 3072 项清零
     end
     else begin
         // 伪随机替换
@@ -601,8 +621,8 @@ always @(posedge clk or negedge resetn) begin
                     hit_response_enable_r    <= hit_response_enable_in;
 
 
-                    dirty_way0_r             <= dirty_way0[index];
-                    dirty_way1_r             <= dirty_way1[index];
+                    dirty_way0_r             <= (dc_d0_we_r && (index == dc_d_waddr_r)) ? dc_d_wdata_r : dirty_way0[index];
+                    dirty_way1_r             <= (dc_d1_we_r && (index == dc_d_waddr_r)) ? dc_d_wdata_r : dirty_way1[index];
                     main_state               <= `MAIN_LOOKUP;
                 end
                 else begin
@@ -612,8 +632,6 @@ always @(posedge clk or negedge resetn) begin
 
            `MAIN_LOOKUP: begin
                 if (lookup_read_hit) begin
-                    LRU[req_index_r]         <= ~hit_way;
-
                     if (code2 &&
                         (code2_0 != 3'b000) &&
                         (hit_way ? way1_d : way0_d)) begin
@@ -623,23 +641,20 @@ always @(posedge clk or negedge resetn) begin
                         replace_tag_r            <= hit_way ? way1_tag : way0_tag;
                         replace_valid_r          <= 1'b1;
                         replace_dirty_r          <= 1'b1;
-                        replace_line_r           <= hit_way ? {data_way1_bank3_r, data_way1_bank2_r,
-                                                    data_way1_bank1_r, data_way1_bank0_r} :
-                                                    {data_way0_bank3_r, data_way0_bank2_r,
-                                                    data_way0_bank1_r, data_way0_bank0_r};
+                        replace_line_r           <= hit_way ? {eff_w1_b3, eff_w1_b2, eff_w1_b1, eff_w1_b0} :
+                                                              {eff_w0_b3, eff_w0_b2, eff_w0_b1, eff_w0_b0};
                         wr_req_sent_r            <= 1'b0;
                         req_valid_r              <= 1'b0;
                         main_state               <= `MAIN_REPLACE;
                     end
                     else if (code2) begin
                         // I-cache命中，或者D-cache干净命中，直接清V
-                        wb_valid_r               <= 1'b1;
                         wb_way_r                 <= hit_way;
                         wb_index_r               <= req_index_r;
                         req_valid_r              <= 1'b0;
                         main_state               <= `MAIN_IDLE;
                     end
-                    else if (lookup_read_pipe && valid && addr_ok) begin
+                    else if (lookup_hit_pipe && valid && addr_ok) begin
                         // 读命中且下一拍请求已握手：留在 LOOKUP（I$/D$）
                         req_valid_r              <= 1'b1;
                         req_op_r                 <= cacop_this_cache ? 1'b0 : op;
@@ -653,8 +668,8 @@ always @(posedge clk or negedge resetn) begin
                         cacop_this_cache_r       <= cacop_this_cache;
                         cache_code_r             <= cache_code;
                         hit_response_enable_r    <= hit_response_enable_in;
-                        dirty_way0_r             <= dirty_way0[index];
-                        dirty_way1_r             <= dirty_way1[index];
+                        dirty_way0_r             <= (dc_d0_we_r && (index == dc_d_waddr_r)) ? dc_d_wdata_r : dirty_way0[index];
+                        dirty_way1_r             <= (dc_d1_we_r && (index == dc_d_waddr_r)) ? dc_d_wdata_r : dirty_way1[index];
                         main_state               <= `MAIN_LOOKUP;
                     end
                     else begin
@@ -663,20 +678,36 @@ always @(posedge clk or negedge resetn) begin
                     end
                 end
                 else if (lookup_write_hit) begin
-                    // 写命中：主状态机只负责确认命中
-                    // 真正写 Data Bank 的动作交给 Write Buffer 状态机
-                    wb_valid_r               <= 1'b1;
+                    // 【优·IPC】写命中直入 WB_WRITE（消除 WB_IDLE 空等拍），且在 wb_idle 时直接流水接收下一请求
                     wb_way_r                 <= hit_way;
                     wb_index_r               <= req_index_r;
                     wb_bank_r                <= req_offset_r[3:2];
                     wb_wstrb_r               <= req_wstrb_r;
-                    // LOOKUP 拍已经读出命中字，这里保存合并后的新字
                     wb_wdata_r               <= merged_hit_word;
 
-                    // 命中一路后，把另一路标成"更旧"
-                    LRU[req_index_r]         <= ~hit_way;
-                    req_valid_r              <= 1'b0;
-                    main_state               <= `MAIN_IDLE;
+                    if (lookup_hit_pipe && valid && addr_ok) begin
+                        req_valid_r              <= 1'b1;
+                        req_op_r                 <= cacop_this_cache ? 1'b0 : op;
+                        req_index_r              <= index;
+                        req_tag_r                <= tag;
+                        req_offset_r             <= offset;
+                        req_wstrb_r              <= wstrb;
+                        req_wdata_r              <= wdata;
+                        uncache_valid_r          <= uncache_valid & ~cacop_this_cache;
+                        uncache_wr_r             <= uncache_wr;
+                        cacop_this_cache_r       <= cacop_this_cache;
+                        cache_code_r             <= cache_code;
+                        hit_response_enable_r    <= hit_response_enable_in;
+                        dirty_way0_r             <= ((index == req_index_r) && !hit_way) ? 1'b1 :
+                                                    (dc_d0_we_r && (index == dc_d_waddr_r)) ? dc_d_wdata_r : dirty_way0[index];
+                        dirty_way1_r             <= ((index == req_index_r) &&  hit_way) ? 1'b1 :
+                                                    (dc_d1_we_r && (index == dc_d_waddr_r)) ? dc_d_wdata_r : dirty_way1[index];
+                        main_state               <= `MAIN_LOOKUP;
+                    end
+                    else begin
+                        req_valid_r              <= 1'b0;
+                        main_state               <= `MAIN_IDLE;
+                    end
                 end
                 else if (lookup_miss) begin
                     if(code2)begin
@@ -687,7 +718,7 @@ always @(posedge clk or negedge resetn) begin
                         cacop_this_cache_r       <= 1'b0;
                     end
                     else begin
-                    // LOOKUP 缺失：把当前缺失事务搬进 Miss Buffer
+                    // LOOKUP 缺失：把当前缺失事务搬进 Miss Buffer（若前拍有同组 WB 写则一并合并入脏行）
                         miss_op_r                <= req_op_r;
                         miss_index_r             <= req_index_r;
                         miss_tag_r               <= req_tag_r;
@@ -698,10 +729,8 @@ always @(posedge clk or negedge resetn) begin
                         replace_tag_r            <= replace_tag;
                         replace_valid_r          <= replace_valid;
                         replace_dirty_r          <= replace_dirty;
-                        replace_line_r           <= replace_way ? {data_way1_bank3_r, data_way1_bank2_r,
-                                                    data_way1_bank1_r, data_way1_bank0_r} : 
-                                                    {data_way0_bank3_r, data_way0_bank2_r,
-                                                    data_way0_bank1_r, data_way0_bank0_r};
+                        replace_line_r           <= replace_way ? {eff_w1_b3, eff_w1_b2, eff_w1_b1, eff_w1_b0} :
+                                                                  {eff_w0_b3, eff_w0_b2, eff_w0_b1, eff_w0_b0};
                         req_valid_r              <= 1'b0;
                         rd_req_sent_r            <= 1'b0;
                         wr_req_sent_r            <= 1'b0;
@@ -844,16 +873,7 @@ always @(posedge clk or negedge resetn) begin
                     refill_cnt_r             <= refill_cnt_r + 2'b01;
 
                     if (ret_last) begin
-                        // REFILL 结束：更新 TagV/Dirty/LRU/Data Bank
-                        // 这里统一把最终缓存行拆回 4 个 Data Bank 写入目标路
-                        if (replace_way_r) begin
-                            dirty_way1[miss_index_r] <= miss_op_r;
-                        end
-                        else begin
-                            dirty_way0[miss_index_r] <= miss_op_r;
-                        end
-
-                        LRU[miss_index_r]        <= ~replace_way_r;
+                        // REFILL 结束：TagV/Data Bank 更新（LRU/Dirty 在独立无复位 LUTRAM 块更新）
                         refill_cnt_r             <= 2'b0;
                         rd_req_sent_r            <= 1'b0;
                         wr_req_sent_r            <= 1'b0;
@@ -868,35 +888,63 @@ always @(posedge clk or negedge resetn) begin
         endcase
 
 
-        // Write Buffer 小状态机
-        case (wb_state)
-            `WB_IDLE: begin
-                if (wb_valid_r) begin
-                    wb_state                 <= `WB_WRITE;
-                end
+        // Write Buffer 小状态机：写命中/code2 直入 WB_WRITE，消除 WB_IDLE 空等拍
+        if (((main_state == `MAIN_LOOKUP) &&
+             (lookup_write_hit ||
+              (lookup_read_hit && code2 && !((code2_0 != 3'b000) && (hit_way ? way1_d : way0_d))))) ||
+            ((main_state == `MAIN_REPLACE) && code2 && !wr_req_sent_r && wr_rdy)) begin
+            wb_valid_r <= 1'b1;
+            wb_state   <= `WB_WRITE;
+        end
+        else if (wb_state == `WB_WRITE) begin
+            if (code2) begin
+                cacop_this_cache_r <= 1'b0;
             end
-
-            `WB_WRITE: begin
-                // 命中写的数据由 Data Bank 访问块统一写入，这里只维护脏位
-                if(code2)begin
-                    cacop_this_cache_r       <= 1'b0;
-                end
-                else if (wb_way_r) begin
-                    dirty_way1[wb_index_r]   <= 1'b1;
-                end
-                else begin
-                    dirty_way0[wb_index_r]   <= 1'b1;
-                end
-
-                wb_valid_r               <= 1'b0;
-                wb_state                 <= `WB_IDLE;
-            end
-
-            default: begin
-                wb_state                 <= `WB_IDLE;
-            end
-        endcase
+            wb_valid_r <= 1'b0;
+            wb_state   <= `WB_IDLE;
+        end
     end
+end
+
+// 独立无复位 LRU / Dirty LUTRAM 写口（打一拍写口切断 tagv BRAM -> LUTRAM WE 关键路径）
+wire                    dc_lru_hit_we    = (main_state == `MAIN_LOOKUP) && (lookup_read_hit || lookup_write_hit);
+wire                    dc_lru_refill_we = (main_state == `MAIN_REFILL) && !code0 && !code1 &&
+                                           !(uncache_valid_r && ~uncache_wr_r) && ret_valid && ret_last;
+wire                    dc_lru_we        = dc_lru_hit_we || dc_lru_refill_we;
+wire [`INDEX_WIDTH-1:0] dc_lru_waddr     = dc_lru_hit_we ? req_index_r : miss_index_r;
+wire                    dc_lru_wdata     = dc_lru_hit_we ? ~hit_way    : ~replace_way_r;
+
+wire                    dc_d_hit_we      = (main_state == `MAIN_LOOKUP) && lookup_write_hit;
+wire                    dc_d0_we         = (dc_d_hit_we && !hit_way) || (dc_lru_refill_we && !replace_way_r);
+wire                    dc_d1_we         = (dc_d_hit_we &&  hit_way) || (dc_lru_refill_we &&  replace_way_r);
+wire [`INDEX_WIDTH-1:0] dc_d_waddr       = dc_d_hit_we ? req_index_r : miss_index_r;
+wire                    dc_d_wdata       = dc_d_hit_we ? 1'b1        : miss_op_r;
+
+always @(posedge clk or negedge resetn) begin
+    if (!resetn) begin
+        dc_lru_we_r    <= 1'b0;
+        dc_lru_waddr_r <= {`INDEX_WIDTH{1'b0}};
+        dc_lru_wdata_r <= 1'b0;
+        dc_d0_we_r     <= 1'b0;
+        dc_d1_we_r     <= 1'b0;
+        dc_d_waddr_r   <= {`INDEX_WIDTH{1'b0}};
+        dc_d_wdata_r   <= 1'b0;
+    end
+    else begin
+        dc_lru_we_r    <= dc_lru_we;
+        dc_lru_waddr_r <= dc_lru_waddr;
+        dc_lru_wdata_r <= dc_lru_wdata;
+        dc_d0_we_r     <= dc_d0_we;
+        dc_d1_we_r     <= dc_d1_we;
+        dc_d_waddr_r   <= dc_d_waddr;
+        dc_d_wdata_r   <= dc_d_wdata;
+    end
+end
+
+always @(posedge clk) begin
+    if (dc_lru_we_r) LRU[dc_lru_waddr_r]      <= dc_lru_wdata_r;
+    if (dc_d0_we_r)  dirty_way0[dc_d_waddr_r] <= dc_d_wdata_r;
+    if (dc_d1_we_r)  dirty_way1[dc_d_waddr_r] <= dc_d_wdata_r;
 end
 
 //assign addr_ok = (main_state == `MAIN_IDLE) && can_accept_req;
@@ -906,13 +954,11 @@ assign  data_ok  = (data_ok_lookup_hit) ||
                    ((main_state == `MAIN_REFILL) && ret_valid && ret_last) ||
                    cacop_done;
 
-// LOOKUP 仅在真实命中时返回 Data Bank 候选 word；其余周期由后续分支决定或输出 0
-assign  rdata    = ((main_state == `MAIN_LOOKUP) &&
-                    (lookup_read_hit || lookup_write_hit)) ? (req_op_r ? merged_hit_word :
-                    hit_word) : 
-                    ((main_state == `MAIN_REFILL) && ret_valid && ret_last) ? ((uncache_valid_r && !uncache_wr_r) ? ret_data : 
-                    refill_final_word) : 
-                    32'b0;
+// 【优·时序】rdata 仅在读请求 data_ok=1 时被核心采样，省去多余的 hit/op 门控与 merged_hit_word 串行逻辑，
+// 使 tagv BRAM -> data_ok_way1_hit -> rdata 缩短至单级 LUT6！
+assign  rdata    = (main_state == `MAIN_LOOKUP)
+                   ? (data_ok_way1_hit ? way1_word : way0_word)
+                   : ((uncache_valid_r && !uncache_wr_r) ? ret_data : refill_final_word);
 
 assign  rd_req   = (main_state == `MAIN_REFILL) && !rd_req_sent_r && !code0 && !code1;
 assign  rd_type  = 3'b010;

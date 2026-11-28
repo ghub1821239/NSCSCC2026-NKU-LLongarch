@@ -47,8 +47,14 @@ module icache (
 reg     [2:0]               main_state;
 reg                         wb_state;
 
-// 最近最少使用
-reg                         LRU               [`GROUP_NUM-1:0];
+// 最近最少使用（采用无复位分布式 LUTRAM，避免 1024-FF 扇出瓶颈并大幅降面积）
+(* ram_style = "distributed" *) reg LRU [0:`GROUP_NUM-1];
+// synthesis translate_off
+initial begin : init_icache_lru
+    integer li;
+    for (li = 0; li < `GROUP_NUM; li = li + 1) LRU[li] = 1'b0;
+end
+// synthesis translate_on
 // 伪随机替换
 // reg [22:0] LFSR;
 
@@ -412,10 +418,7 @@ always @(posedge clk or negedge resetn) begin
         cacop_this_cache_r <= 1'b0;
         cache_code_r       <= 5'b0;
 
-        // 这里只清元数据，不整片清零 Data RAM，避免破坏 BRAM 推断风格。
-        for (i = 0; i < `GROUP_NUM; i = i + 1) begin
-            LRU[i]             <= 1'b0;
-        end
+        // LRU 已改为无复位分布式 LUTRAM，此处不再对 1024 项清零
     end
     else begin
         // 伪随机替换
@@ -446,7 +449,7 @@ always @(posedge clk or negedge resetn) begin
             `MAIN_LOOKUP: begin
                 if (lookup_read_hit) begin
                     // 第一拍：锁存请求，并向两路 TagV/Data Bank 发读地址
-                    LRU[req_index_r]   <= ~hit_way;
+                    // （LRU 更新移至下方独立无复位 LUTRAM 写块）
                     // 写命中：主状态机只负责确认命中
                     if (!cacop_this_cache_r) begin
                         if (valid && can_accept_req) begin
@@ -538,9 +541,7 @@ always @(posedge clk or negedge resetn) begin
                     refill_cnt_r       <= refill_cnt_r + 2'b01;
 
                     if (ret_last) begin
-                        // REFILL 结束：更新 TagV/LRU/Data Bank
-                        // 这里统一把最终缓存行拆回 4 个 Data Bank 写入目标路
-                        LRU[miss_index_r]  <= ~replace_way_r;
+                        // REFILL 结束：更新 TagV/Data Bank（LRU 在独立无复位块更新）
                         refill_cnt_r       <= 2'b0;
                         rd_req_sent_r      <= 1'b0;
                         main_state         <= `MAIN_IDLE;
@@ -572,6 +573,37 @@ always @(posedge clk or negedge resetn) begin
                 wb_state           <= `WB_IDLE;
             end
         endcase
+    end
+end
+
+// 独立无复位 LRU LUTRAM 写口（打一拍写使能/地址/数据，彻底切断 tagv BRAM -> LUTRAM WE 路径）
+wire                    ic_lru_hit_we    = (main_state == `MAIN_LOOKUP) && lookup_read_hit;
+wire                    ic_lru_refill_we = (main_state == `MAIN_REFILL) && !code0 && !code1 &&
+                                           !uncache_valid_r && ret_valid && ret_last;
+wire                    ic_lru_we        = ic_lru_hit_we || ic_lru_refill_we;
+wire [`INDEX_WIDTH-1:0] ic_lru_waddr     = ic_lru_hit_we ? req_index_r : miss_index_r;
+wire                    ic_lru_wdata     = ic_lru_hit_we ? ~hit_way    : ~replace_way_r;
+
+reg                     ic_lru_we_r;
+reg  [`INDEX_WIDTH-1:0] ic_lru_waddr_r;
+reg                     ic_lru_wdata_r;
+
+always @(posedge clk or negedge resetn) begin
+    if (!resetn) begin
+        ic_lru_we_r    <= 1'b0;
+        ic_lru_waddr_r <= {`INDEX_WIDTH{1'b0}};
+        ic_lru_wdata_r <= 1'b0;
+    end
+    else begin
+        ic_lru_we_r    <= ic_lru_we;
+        ic_lru_waddr_r <= ic_lru_waddr;
+        ic_lru_wdata_r <= ic_lru_wdata;
+    end
+end
+
+always @(posedge clk) begin
+    if (ic_lru_we_r) begin
+        LRU[ic_lru_waddr_r] <= ic_lru_wdata_r;
     end
 end
 
