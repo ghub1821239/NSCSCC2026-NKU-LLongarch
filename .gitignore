@@ -1,0 +1,31 @@
+# 根目录只保留版本管理配置和提交包中的硬件设计。
+/*
+!/.gitignore
+!/.gitattributes
+!/mips-ooo-submit/
+/mips-ooo-submit/*
+!/mips-ooo-submit/rtl/
+
+# 硬件目录只跟踪源码、头文件、约束和原始 IP 配置。
+/mips-ooo-submit/rtl/**
+!/mips-ooo-submit/rtl/**/
+!/mips-ooo-submit/rtl/**/*.v
+!/mips-ooo-submit/rtl/**/*.sv
+!/mips-ooo-submit/rtl/**/*.vh
+!/mips-ooo-submit/rtl/**/*.svh
+!/mips-ooo-submit/rtl/**/*.h
+!/mips-ooo-submit/rtl/**/*.vhd
+!/mips-ooo-submit/rtl/**/*.vhdl
+!/mips-ooo-submit/rtl/**/*.xdc
+!/mips-ooo-submit/rtl/**/*.xci
+!/mips-ooo-submit/rtl/**/*.prj
+
+# 不跟踪工具生成的源码副本和缓存。
+.Xil/
+xsim.dir/
+*.sim/
+*.runs/
+*.cache/
+*.gen/
+*.ip_user_files/
+._*

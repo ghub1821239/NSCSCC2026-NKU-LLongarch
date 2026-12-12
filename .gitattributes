@@ -1,0 +1,4 @@
+# 保留硬件源码、约束和 IP 配置的原始字节。
+/mips-ooo-submit/rtl/** -text
+/.gitattributes text eol=lf
+/.gitignore text eol=lf
